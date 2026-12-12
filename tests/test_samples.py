@@ -3,7 +3,7 @@ from PIL import Image
 import pytest
 
 from wfc import CompatibilityTable, ContradictionError, PatternLibrary, PNGRenderer, RangePatternRenderer
-from wfc.pipeline import SOLVERS
+from wfc.solvers import SOLVERS
 
 pytestmark = pytest.mark.integration
 

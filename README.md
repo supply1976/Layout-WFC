@@ -27,7 +27,7 @@ python scripts/run.py \
 python scripts/run.py \
   --input-mode patterns \
   --input-file input_samples/t5_128/encoded_patterns.npz \
-  --pattern-rank 3x3_complete --solver wfc_enhanced2 \
+  --pattern-rank 3x3_complete \
   --output-size 16 16 --seed 0 --max-attempts 20 --output-dir outputs
 ```
 
@@ -42,12 +42,16 @@ PNG patch size and overlap accept either one integer or two integers in vertical
 
 The defaults are `wfc_enhanced`, a 2×2 output grid, one output, and `3x3_complete` for range patterns. `--start-token ID` pins the top-left cell for every solver. Explicit seeds increase by one per attempt; generated random seeds are recorded. The default total attempt budget is `1000 * num_outputs`; use `--max-attempts` to bound it explicitly.
 
-| Solver | Behavior |
-| --- | --- |
-| `wfc` | Reference WFC with explicit unions of allowed neighbor IDs |
-| `wfc_enhanced` | WFC with sparse row unions and AC-3 propagation |
-| `wfc_enhanced2` | WFC with incremental AC-4 propagation and 32-bit support counters |
-| `mrf` | Greedy row-major sampling; frequency-weighted first cell, uniform subsequent choices |
+All four solvers, their shared base classes, and the solver registry are defined in `src/wfc/solvers.py`. Its `DEFAULT_SOLVER = "wfc_enhanced"` is shared by the CLI and `generate()`. Both commands above use that default; select another implementation with `--solver NAME`.
+
+| Solver | Implementation | Characteristics |
+| --- | --- | --- |
+| `wfc` / `WFCSolver` | Weighted-entropy observation with AC-3 propagation; explicitly unions the allowed neighbors of each candidate pattern. | Reference implementation that is easy to inspect; more work occurs in Python loops. |
+| **`wfc_enhanced` / `WFCSolverEnhanced` (default)** | Uses the same observation and propagation loop, with sparse matrix row unions and a fast path for a single candidate. | Reduces per-pattern iteration while keeping memory requirements moderate. |
+| `wfc_enhanced2` / `WFCSolverEnhanced2` | AC-4 propagation maintains 32-bit support counters and incrementally updates them when candidates are removed. | Avoids repeated support calculations; the additional counter array increases memory use. |
+| `mrf` / `MRFSolver` | Greedy row-major sampling constrained by the upper and left neighbors; frequency-weighted first cell and uniform subsequent choices. | Simple sequential generation that can reach a dead end and require a new attempt. |
+
+All four implementations support both input modes through their supplied compatibility table.
 
 WFC solvers establish initial consistency and select cells by weighted Shannon entropy. All solvers validate their completed grids. A contradiction triggers a fresh attempt; invalid inputs and unexpected errors do not. Repeating a seed with the same solver, input, and settings is deterministic within the same software environment. Different solvers need not produce identical grids or success rates.
 
@@ -107,7 +111,11 @@ PNGRenderer(library).render(grid).save("generated.png")
 
 For range inputs, use `PatternLibrary.from_npz(path, pattern_rank=...)` and `RangePatternRenderer(library.patterns, library.index_to_width, library.index_to_height)`. Its `grid_to_encoded_pattern(grid)`, `pattern_decode(pattern)`, `plot_output_pattern(pattern, seed)`, and `pattern_to_bbox_list(pattern)` methods handle reconstruction and decoding. Programmatic plotting returns figures for the caller to close.
 
-This refactor deliberately changes the old API:
+Solver implementations and shared classes now live in `wfc.solvers`; use that module instead of the removed `wfc.base`, `wfc.wfc_solver`, `wfc.wfc_solver_enhance`, `wfc.wfc_solver_enhance2`, and `wfc.mrf_solver` modules. Top-level imports such as `from wfc import WFCSolverEnhanced, ContradictionError` remain supported. Import the registry and default with `from wfc.solvers import SOLVERS, DEFAULT_SOLVER`.
+
+This module consolidation preserves the solver constructor and `solve()` signatures, algorithms, fixed-seed behavior, and versioned compatibility caches.
+
+The earlier sparse-pipeline refactor introduced these API changes:
 
 - `PatternLibrary` takes `(patterns, frequencies=None, overlap=None, mode="png", ...)`; patch dimensions are inferred. `patterns` and `frequencies` replace `idx2pattern` and `freqs`.
 - `from_png(..., patch_size=...)` replaces the `N` argument; `from_npz` replaces `from_extracted_patterns`.
@@ -116,7 +124,7 @@ This refactor deliberately changes the old API:
 - `ContradictionError`, a `RuntimeError` subclass, represents retryable generation failure. Grid validation failures indicate invalid data or an implementation error.
 - Old compatibility caches must be rebuilt. Existing range input/output archives retain their structure. Exact outputs from earlier solver versions are not preserved.
 
-The implementation is separated into pattern loading/validation, sparse compatibility, shared solver infrastructure, individual propagation algorithms, renderers, generation/persistence, and CLI parsing. Pandas is no longer required.
+The implementation is separated into pattern loading/validation, sparse compatibility, one `solvers.py` module containing the shared infrastructure and four algorithms, renderers, generation/persistence, and CLI parsing. Pandas is no longer required.
 
 ## Tests and benchmarks
 

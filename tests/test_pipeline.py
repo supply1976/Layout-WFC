@@ -6,9 +6,10 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from wfc import CompatibilityTable, ContradictionError
+from wfc import CompatibilityTable, ContradictionError, PatternLibrary, WFCSolverEnhanced
 from wfc.cli import main
-from wfc.pipeline import SOLVERS, generate
+from wfc.pipeline import generate
+from wfc.solvers import DEFAULT_SOLVER, SOLVERS
 from conftest import range_library, ROOT
 
 
@@ -22,6 +23,9 @@ def test_png_cli_saves_image_and_grids(tmp_path):
     with Image.open(images[0]) as image:
         assert image.size == (5, 4)
     grid_path = next((tmp_path / "output").rglob("grids.npz"))
+    assert "Solver: wfc_enhanced\n" in (
+        grid_path.parent / "generation_summary.txt"
+    ).read_text()
     with np.load(grid_path) as data:
         assert data["grids"].shape == (1, 3, 4)
         assert data["seeds"].tolist() == [0]
@@ -40,11 +44,45 @@ def test_range_cli_dispatch_and_artifact_roundtrip(tmp_path):
     before = plt.get_fignums()
     assert main(["--input-mode", "patterns", "--input-file", str(source), "--pattern-rank", "custom", "--seed", "0", "--output-dir", str(tmp_path / "output")]) == 0
     output = next((tmp_path / "output").rglob("wfc_outputs_*_patterns.npz"))
+    assert "Solver: wfc_enhanced\n" in (
+        output.parent / "generation_summary.txt"
+    ).read_text()
     with np.load(output, allow_pickle=True) as data:
         assert set(data.files) == {"patterns", "seeds", "index_to_width", "index_to_height"}
         assert data["patterns"].shape == (1, 4, 4, 3)
         assert data["index_to_width"].item()[0] == 20
     assert plt.get_fignums() == before
+
+
+@pytest.mark.parametrize("mode", ["png", "patterns"])
+def test_generate_uses_enhanced_solver_by_default(
+    mode, tmp_path, independent_library, monkeypatch,
+):
+    assert DEFAULT_SOLVER == "wfc_enhanced"
+    assert SOLVERS[DEFAULT_SOLVER] is WFCSolverEnhanced
+    library = independent_library
+    if mode == "patterns":
+        source = range_library()
+        patterns = source.patterns[:1].copy()
+        patterns[..., 0] = 1
+        library = PatternLibrary(
+            patterns, mode="patterns", index_to_width=source.index_to_width,
+            index_to_height=source.index_to_height,
+        )
+    calls = []
+
+    class TrackingSolver(WFCSolverEnhanced):
+        def solve(self, H, W, seed=None, start_token=None):
+            calls.append((H, W, seed, start_token))
+            return super().solve(H, W, seed=seed, start_token=start_token)
+
+    monkeypatch.setitem(SOLVERS, DEFAULT_SOLVER, TrackingSolver)
+    result = generate(
+        library, CompatibilityTable.build(library), tmp_path / mode,
+        seed=0, max_attempts=1,
+    )
+    assert result.complete
+    assert calls == [(2, 2, 0, None)]
 
 
 def test_partial_results_and_seed_log(tmp_path, independent_library, monkeypatch):

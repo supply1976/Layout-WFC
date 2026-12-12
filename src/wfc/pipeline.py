@@ -7,20 +7,9 @@ import time
 
 import numpy as np
 
-from .base import ContradictionError
-from .mrf_solver import MRFSolver
 from .patterns import pair, positive_int
 from .renderer import PNGRenderer, RangePatternRenderer
-from .wfc_solver import WFCSolver
-from .wfc_solver_enhance import WFCSolverEnhanced
-from .wfc_solver_enhance2 import WFCSolverEnhanced2
-
-SOLVERS = {
-    "wfc": WFCSolver,
-    "wfc_enhanced": WFCSolverEnhanced,
-    "wfc_enhanced2": WFCSolverEnhanced2,
-    "mrf": MRFSolver,
-}
+from .solvers import DEFAULT_SOLVER, SOLVERS, ContradictionError
 
 
 @dataclass(frozen=True)
@@ -40,7 +29,7 @@ def generate(
     compatibility,
     output_dir,
     *,
-    solver_name="wfc_enhanced",
+    solver_name=DEFAULT_SOLVER,
     output_size=(2, 2),
     num_outputs=1,
     seed=None,

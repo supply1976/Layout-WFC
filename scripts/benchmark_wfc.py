@@ -12,7 +12,7 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC_DIR))
 
 from wfc import CompatibilityTable, ContradictionError, PatternLibrary, RangePatternRenderer
-from wfc.pipeline import SOLVERS
+from wfc.solvers import SOLVERS
 
 
 def worker(args):

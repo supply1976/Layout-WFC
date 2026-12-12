@@ -8,7 +8,8 @@ import time
 
 from .compatibility import CompatibilityTable
 from .patterns import PatternLibrary
-from .pipeline import SOLVERS, generate
+from .pipeline import generate
+from .solvers import DEFAULT_SOLVER, SOLVERS
 
 
 def _one_or_two(parser, values, name):
@@ -36,7 +37,10 @@ def parse_args(argv=None):
         "--output-size", type=int, nargs=2, default=(2, 2), metavar=("H", "W"),
         help="Output pattern-cell grid dimensions (default: 2 2)",
     )
-    parser.add_argument("--solver", choices=SOLVERS, default="wfc_enhanced")
+    parser.add_argument(
+        "--solver", choices=SOLVERS, default=DEFAULT_SOLVER,
+        help=f"Solver algorithm (default: {DEFAULT_SOLVER})",
+    )
     parser.add_argument("--seed", type=int)
     parser.add_argument("--start-token", type=int, help="Pin token at the top-left cell")
     parser.add_argument("--num-outputs", type=int, default=1)
