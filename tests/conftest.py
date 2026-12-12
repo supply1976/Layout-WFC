@@ -1,0 +1,39 @@
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from wfc import PatternLibrary
+
+os.environ.setdefault("MPLBACKEND", "Agg")
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def encode(motif, heights, widths):
+    h, w = np.meshgrid(np.pad(heights, 1), np.pad(widths, 1), indexing="ij")
+    return np.stack((motif, h, w), axis=-1).astype(np.int32)
+
+
+def range_library(ny=3, nx=3):
+    rng = np.random.default_rng(7)
+    motif = rng.integers(0, 2, (ny + 2, nx + 2))
+    heights = rng.integers(1, 3, ny)
+    widths = rng.integers(1, 3, nx)
+    patterns = [encode(motif[y:y + ny, x:x + nx], heights[y:y + ny - 2], widths[x:x + nx - 2]) for y in range(3) for x in range(3)]
+    return PatternLibrary(np.stack(patterns), mode="patterns", index_to_width={1: 10., 2: 20.}, index_to_height={1: 15., 2: 25.})
+
+
+@pytest.fixture
+def independent_library():
+    return PatternLibrary(np.arange(3, dtype=np.uint8).reshape(3, 1, 1, 1), [1, 2, 4])
+
+
+@pytest.fixture
+def incompatible_library():
+    return PatternLibrary(np.array([[[[0], [1]], [[1], [0]]]], dtype=np.uint8))
+
+
+@pytest.fixture
+def sample_root():
+    return ROOT

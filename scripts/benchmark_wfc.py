@@ -1,0 +1,81 @@
+"""Benchmark each solver/grid in a fresh process, including peak resident memory."""
+
+import argparse
+import json
+from pathlib import Path
+import resource
+import subprocess
+import sys
+import time
+
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(SRC_DIR))
+
+from wfc import CompatibilityTable, ContradictionError, PatternLibrary, RangePatternRenderer
+from wfc.pipeline import SOLVERS
+
+
+def worker(args):
+    start = time.perf_counter()
+    lib = PatternLibrary.from_npz(args.input_file, args.pattern_rank)
+    table = CompatibilityTable.build(lib)
+    build_seconds = time.perf_counter() - start
+    solver = SOLVERS[args.worker](lib, table)
+    size = args.sizes[0]
+    successful_seed = None
+    start = time.perf_counter()
+    for seed in range(args.max_attempts):
+        try:
+            grid = solver.solve(size, size, seed=seed)
+        except ContradictionError:
+            continue
+        table.validate_grid(grid)
+        renderer = RangePatternRenderer(lib.patterns, lib.index_to_width, lib.index_to_height)
+        renderer.pattern_decode(renderer.grid_to_encoded_pattern(grid))
+        successful_seed = seed
+        break
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak_mib = rss / (1024**2 if sys.platform == "darwin" else 1024)
+    return dict(
+        solver=args.worker, grid_size=[size, size], rank=args.pattern_rank,
+        pattern_count=lib.K, compatibility_entries=sum(m.nnz for m in table.matrices),
+        compatibility_bytes=sum(m.data.nbytes + m.indices.nbytes + m.indptr.nbytes for m in table.matrices),
+        load_and_build_seconds=build_seconds, solve_and_reconstruct_seconds=time.perf_counter() - start,
+        attempts=seed + 1, contradictions=seed if successful_seed is not None else seed + 1,
+        successful_seed=successful_seed, peak_rss_mib=peak_mib,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input-file", default="input_samples/t5_128/encoded_patterns.npz")
+    parser.add_argument("--pattern-rank", default="3x3_complete")
+    parser.add_argument("--sizes", nargs="+", type=int, default=[2, 4, 8, 16])
+    parser.add_argument("--solvers", nargs="+", choices=SOLVERS, default=["wfc_enhanced", "wfc_enhanced2"])
+    parser.add_argument("--max-attempts", type=int, default=20)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--worker", choices=SOLVERS, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.max_attempts < 1 or any(size < 1 for size in args.sizes):
+        parser.error("sizes and max-attempts must be positive")
+    if args.worker:
+        print(json.dumps(worker(args)))
+        return 0
+    results = []
+    for name in args.solvers:
+        for size in args.sizes:
+            command = [sys.executable, str(Path(__file__).resolve()), "--worker", name, "--input-file", args.input_file, "--pattern-rank", args.pattern_rank, "--sizes", str(size), "--max-attempts", str(args.max_attempts)]
+            process = subprocess.run(command, capture_output=True, text=True, check=True)
+            result = json.loads(process.stdout)
+            results.append(result)
+            print(f"{name} {size}x{size}: seed={result['successful_seed']}, {result['solve_and_reconstruct_seconds']:.3f}s, {result['peak_rss_mib']:.1f} MiB", file=sys.stderr)
+    text = json.dumps(results, indent=2) + "\n"
+    if args.output:
+        args.output.write_text(text)
+    else:
+        print(text, end="")
+    return 0 if all(r["successful_seed"] is not None and r["peak_rss_mib"] < 1024 for r in results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

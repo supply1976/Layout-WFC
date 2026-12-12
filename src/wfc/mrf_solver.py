@@ -1,32 +1,36 @@
+"""Greedy row-major sampling with explicit dead-end detection."""
+
 import numpy as np
-from .base import BaseSolver
+
+from .base import BaseSolver, ContradictionError
+from .compatibility import DOWN, RIGHT
+
 
 class MRFSolver(BaseSolver):
-    def solve(self, H:int, W:int, seed=None, start_token=None):
-        rng = np.random.default_rng(seed)
-        K = self.lib.K
-        weights = self.lib.freqs / self.lib.freqs.sum()
-        allow = self.lib.allow
-        if allow is None:
-            raise ValueError("Compatibility table not built.")
-        if start_token is None:
-            start_token = rng.choice(np.arange(K), p=weights)
-        grid = np.full((H, W), -1, dtype=int)
-        grid[0,0] = start_token
-        for r in range(H):
-            for c in range(W):
-                if r==0 and c==0:
+    def solve(self, H, W, seed=None, start_token=None):
+        H, W, rng = self._validate_request(H, W, seed, start_token)
+        grid = np.full((H, W), -1, dtype=np.int64)
+        grid[0, 0] = (
+            self._choose(np.arange(self.lib.K), rng)
+            if start_token is None else start_token
+        )
+        for y in range(H):
+            for x in range(W):
+                if y == 0 and x == 0:
                     continue
-                possible = set(range(K))
-                if r>0:
-                    nt = grid[r-1,c]
-                    if nt!=-1:
-                        possible &= allow[nt][self.lib.DOWN]
-                if c>0:
-                    wt = grid[r,c-1]
-                    if wt!=-1:
-                        possible &= allow[wt][self.lib.RIGHT]
-                if possible:
-                    sel = rng.choice(list(possible))
-                    grid[r,c]=sel
-        return grid
+                possible = np.ones(self.lib.K, dtype=bool)
+                neighbors = (
+                    (DOWN, grid[y - 1, x] if y else None),
+                    (RIGHT, grid[y, x - 1] if x else None),
+                )
+                for direction, token in neighbors:
+                    if token is not None:
+                        supported = np.zeros(self.lib.K, dtype=bool)
+                        supported[self.compatibility.neighbors(direction, token)] = True
+                        possible &= supported
+                allowed = np.flatnonzero(possible)
+                if not allowed.size:
+                    raise ContradictionError(f"greedy sampling reached a dead end at ({y}, {x})")
+                # Retain uniform sampling after the frequency-weighted first cell.
+                grid[y, x] = rng.choice(allowed)
+        return self._finish(grid)
