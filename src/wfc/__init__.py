@@ -13,12 +13,15 @@ from .solvers import (
     ContradictionError, InitialContradictionError, MRFSolver,
     WFCSolver, WFCSolverEnhanced, WFCSolverEnhanced2,
 )
-from .sources import extract_sample, extract_png, load_grids, load_patches, load_png, save_grids, save_patches
+from .sources import (
+    extract_sample, extract_png, load_grids, load_patches, load_png,
+    reconstruct_input, save_grids, save_input_grid, save_patches,
+)
 
 __all__ = [
     "PatternLibrary", "extract_sample", "load_squish", "encode_squish", "extract_squish",
     "extract_patches", "load_png", "extract_png", "load_patches", "save_patches",
-    "load_grids", "save_grids", "CompatibilityTable",
+    "load_grids", "save_grids", "reconstruct_input", "save_input_grid", "CompatibilityTable",
     "OverlapRule", "RangeRule", "build_compatibility", "ContradictionError", "InitialContradictionError",
     "WFCSolver", "WFCSolverEnhanced", "WFCSolverEnhanced2", "MRFSolver",
     "PixelOutputAdapter", "RangeOutputAdapter", "RangeGeometry", "OutputError",

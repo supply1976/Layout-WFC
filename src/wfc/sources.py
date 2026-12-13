@@ -40,10 +40,12 @@ def extract_png(path, **extraction_options):
 
 def save_patches(path, library):
     metadata = dict(version=PATCH_SCHEMA_VERSION, library=metadata_dict(library.metadata))
+    optional = {} if library.source_grid is None else {"source_grid": library.source_grid}
     np.savez_compressed(
         path, patterns=library.patterns, freqs=library.frequencies,
         overlap=np.asarray(library.overlap),
         metadata=np.array(json.dumps(metadata, allow_nan=False)),
+        **optional,
     )
 
 
@@ -72,9 +74,58 @@ def load_patches(path, overlap=None):
                 data["patterns"], data["freqs"],
                 overlap if overlap is not None else data["overlap"].tolist(),
                 spec["library"],
+                source_grid=data["source_grid"] if "source_grid" in data.files else None,
             )
     except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid patches archive: expected patterns, freqs, overlap and JSON metadata") from exc
+
+
+def reconstruct_input(library):
+    """Restore the full source: pixels/array channels or a squish RangeGeometry.
+
+    Source positions use stride 1 independently of generation overlap. Periodic
+    extensions are cropped to the original shape; augmentation is not applied.
+    Requires provenance recorded during extraction, including squish boundaries.
+    """
+    if library.source_grid is None:
+        raise ValueError("original input positions are unavailable; extract the sample again")
+    if library.metadata.get("encoding") == "range":
+        from .applications.range_patterns import reconstruct_squish_input
+
+        return reconstruct_squish_input(library)
+    from .outputs import stitch_overlaps
+
+    h, w = library.metadata["source"]["shape"]
+    return stitch_overlaps(library.patterns, library.source_grid, (1, 1))[:h, :w].copy()
+
+
+def save_input_grid(path, library):
+    """Write inspectable source token IDs; comment headers keep np.loadtxt usable."""
+    if library.source_grid is None:
+        raise ValueError("original input positions are unavailable; extract the sample again")
+    source = library.metadata["source"]
+    grid = library.source_grid
+    width = len(str(max(library.K - 1, grid.shape[1] - 1)))
+    header = "\n".join([
+        "Original input token grid (original orientation, top-left origin)",
+        "Token IDs, rows and columns are 0-based; first data row is row 0.",
+        "grid[y, x] identifies the source patch with top-left anchor (y, x).",
+        "Use an ID with --start-token to pin the generated top-left patch.",
+        "For squish output, the first physical cell is patch[1, 1] after border removal.",
+        f"source_shape: {tuple(source['shape'])}",
+        f"grid_shape: {grid.shape}",
+        f"patch_size: {library.patch_size}",
+        f"extraction_stride: {tuple(source['stride'])}",
+        f"generation_stride: {library.stride}",
+        f"periodic_input: {source['periodic_input']}",
+        f"augmentation: {library.metadata.get('augmentation', 'unknown')}",
+        f"library_fingerprint: {library.fingerprint}",
+        "Full reconstruction: reconstruct_input(load_patches('patches.npz')).",
+        "Keep this TXT with its patches.npz; IDs require that ordered library.",
+        f"library_metadata: {json.dumps(metadata_dict(library.metadata), allow_nan=False)}",
+        "columns: " + " ".join(f"{x:{width}d}" for x in range(grid.shape[1])),
+    ])
+    np.savetxt(path, grid, fmt=f"%{width}d", header=header, encoding="utf-8")
 
 
 def save_grids(path, grids, seeds, library):

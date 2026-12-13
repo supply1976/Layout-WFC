@@ -126,6 +126,7 @@ def test_cli_process_stops_on_initial_contradiction(tmp_path, cli_process):
         rows = list(csv.DictReader(log))
     assert len(rows) == 1 and rows[0]["status"] == "contradiction"
     assert not (run / "grids.npz").exists()
+    np.testing.assert_array_equal(np.loadtxt(run / "input_grid.txt", dtype=int, ndmin=2), [[0]])
 
 
 @pytest.mark.parametrize("arguments", [["--patch-size", "2"], ["--augment-rot-reflect"], ["--periodic-input"]])
@@ -214,6 +215,13 @@ def test_cli_reports_augmentation_from_sample_and_saved_patches(
     assert main(["generate", "--patches", str(patches), *options,
                  "--output-dir", str(tmp_path / "reused")]) == 0
     second = capsys.readouterr().out
+    reused_patches = next((tmp_path / "reused").rglob("patches.npz"))
+    for path in (patches, reused_patches):
+        np.testing.assert_array_equal(
+            np.loadtxt(path.parent / "input_grid.txt", dtype=int, ndmin=2),
+            load_patches(patches).source_grid,
+        )
+    assert (patches.parent / "input_grid.txt").read_text() == (reused_patches.parent / "input_grid.txt").read_text()
     expected = "enabled" if augment else "disabled"
     for text in (first, second):
         assert "Weights: uniform" in text

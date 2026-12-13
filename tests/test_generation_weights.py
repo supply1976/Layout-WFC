@@ -58,8 +58,12 @@ def test_cli_weight_flag_for_samples_and_cached_patches(source_kind, flags, expe
     first = capsys.readouterr().out
     patches = next((tmp_path / "first").rglob("patches.npz"))
     np.testing.assert_array_equal(load_patches(patches).frequencies, [3, 1])
+    source_grid = np.loadtxt(patches.parent / "input_grid.txt", dtype=int, ndmin=2)
+    np.testing.assert_array_equal(source_grid, [[0, 0, 0, 1]])
+    start_token = int(source_grid[0, -1])
     assert main(["generate", "--patches", str(patches),
                  "--compatibility", str(patches.parent / "compatibility.npz"), *common,
+                 "--start-token", str(start_token),
                  "--output-dir", str(tmp_path / "reused")]) == 0
     second = capsys.readouterr().out
     for text in (first, second):
@@ -67,6 +71,9 @@ def test_cli_weight_flag_for_samples_and_cached_patches(source_kind, flags, expe
         assert "Augmentation: disabled\n" in text
     stored = next((tmp_path / "reused").rglob("patches.npz"))
     np.testing.assert_array_equal(load_patches(stored).frequencies, [3, 1])
+    np.testing.assert_array_equal(np.loadtxt(stored.parent / "input_grid.txt", dtype=int, ndmin=2), source_grid)
+    grids, _ = load_grids(stored.parent / "grids.npz", load_patches(stored))
+    assert grids[0, 0, 0] == start_token
 
 
 @pytest.mark.parametrize("value,expected", [("true", True), ("false", False), ("TrUe", True), ("FaLsE", False)])

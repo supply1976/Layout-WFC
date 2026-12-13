@@ -65,7 +65,7 @@ def parse_args(argv=None):
         help="Use original patch frequencies instead of uniform weights (default: False; flag alone means True)",
     )
     gen.add_argument("--seed", type=int)
-    gen.add_argument("--start-token", type=int, help="Pin a token at the top-left cell")
+    gen.add_argument("--start-token", type=int, help="Pin a 0-based token at the top-left cell; see input_grid.txt for source positions")
     gen.add_argument("--num-outputs", type=int, default=1)
     gen.add_argument("--max-attempts", type=int, help="Total attempt budget (default: 1000 times num-outputs)")
     gen.add_argument("--min-distinct-rows", type=int, help="Squish: accept motifs with at least this many different rows")

@@ -2,7 +2,7 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from wfc import ContradictionError, PixelOutputAdapter, RangeOutputAdapter, RangeRule, build_compatibility, extract_png, extract_sample, load_squish
+from wfc import ContradictionError, PixelOutputAdapter, RangeOutputAdapter, RangeRule, build_compatibility, extract_png, extract_sample, load_png, load_squish, reconstruct_input
 from wfc.solvers import SOLVERS
 
 pytestmark = pytest.mark.integration
@@ -13,6 +13,7 @@ def test_png_samples(sample_root, tmp_path, filename):
     path = sample_root / "samples/bitmaps" / filename
     if not path.exists(): pytest.skip("local PNG samples are not installed")
     lib = extract_png(path, periodic_input=True, augment_rot_reflect=True)
+    np.testing.assert_array_equal(reconstruct_input(lib), load_png(path))
     table = build_compatibility(lib)
     solver = SOLVERS["wfc_enhanced"](table, lib.frequencies)
     for seed in range(20):
@@ -88,6 +89,31 @@ def test_large_squish_grid_with_five_cell_patches_stops_without_seed_retries(squ
                       seed=0, max_attempts=20)
     assert not result.complete and result.attempts == 1
     assert "changing the seed cannot help" in (result.output_dir / "generation_summary.txt").read_text()
+    np.testing.assert_array_equal(
+        np.loadtxt(result.output_dir / "input_grid.txt", dtype=int, ndmin=2), lib.source_grid,
+    )
+
+
+@pytest.mark.parametrize("augment", [False, True])
+def test_layout_002_input_grid_fully_reconstructs_original(squish_sample, tmp_path, augment):
+    from wfc import load_patches, reconstruct_input, save_input_grid, save_patches
+
+    sample = load_squish(squish_sample)
+    library = extract_sample(squish_sample, patch_size=3, augment_rot_reflect=augment)
+    assert sample.motif.shape == (30, 31)
+    assert library.source_grid.shape == (28, 29)
+    assert library.K == (2179 if augment else 569)
+    assert library.source_grid[0, :10].tolist() == (
+        [0, 2, 4, 6, 8, 10, 8, 6, 12, 14] if augment else [0, 1, 2, 3, 4, 5, 4, 3, 6, 7]
+    )
+    save_patches(tmp_path / "patches.npz", library)
+    save_input_grid(tmp_path / "input_grid.txt", library)
+    saved = load_patches(tmp_path / "patches.npz")
+    np.testing.assert_array_equal(np.loadtxt(tmp_path / "input_grid.txt", dtype=int), saved.source_grid)
+    restored = reconstruct_input(saved)
+    np.testing.assert_array_equal(restored.motif, sample.motif)
+    np.testing.assert_array_equal(restored.widths, sample.widths)
+    np.testing.assert_array_equal(restored.heights, sample.heights)
 
 
 def test_squish_diversity_retains_exact_patch_dimensions(squish_sample, tmp_path):

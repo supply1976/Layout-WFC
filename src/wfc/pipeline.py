@@ -10,7 +10,7 @@ import numpy as np
 from .outputs import OutputAdapter
 from .filters import CandidateFilter
 from .solvers import DEFAULT_SOLVER, SOLVERS, ContradictionError, InitialContradictionError
-from .sources import load_grids, save_grids, save_patches
+from .sources import load_grids, save_grids, save_input_grid, save_patches
 from .validation import pair, positive_int, validate_grid_batch
 
 
@@ -85,6 +85,11 @@ def generate(
     output_dir.mkdir(parents=True, exist_ok=False)
     save_patches(output_dir / "patches.npz", library)
     compatibility.save(output_dir / "compatibility.npz")
+    if library.source_grid is not None:
+        save_input_grid(output_dir / "input_grid.txt", library)
+        report(f"Input token grid: {library.source_grid.shape} saved to {output_dir / 'input_grid.txt'}")
+    else:
+        report("Input token grid unavailable: patches have no original input positions; extract the sample again.")
     rng = np.random.default_rng()
     used_seeds = set()
     grids, seeds = [], []

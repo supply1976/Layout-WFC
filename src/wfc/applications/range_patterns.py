@@ -9,7 +9,7 @@ import numpy as np
 from ..archives import open_npz
 from ..compatibility import UP, DOWN, LEFT, RIGHT, edge, matrices_from_signatures
 from ..outputs import stitch_overlaps
-from ..patterns import collect_patterns, patch_variants, patch_windows
+from ..patterns import collect_patterns, patch_variants, patch_windows, with_source_grid
 from ..validation import pair, validate_grid
 
 
@@ -154,9 +154,9 @@ def extract_squish(
     )
     metadata["augmentation"] = bool(augment_rot_reflect)
 
-    def normalized_patches():
+    def normalized_patches(augment):
         for patch in patch_windows(encoded, shape, periodic_input):
-            for variant, turns in patch_variants(patch, augment_rot_reflect):
+            for variant, turns in patch_variants(patch, augment):
                 variant = variant.copy()
                 if turns % 2:
                     variant[..., [1, 2]] = variant[..., [2, 1]]
@@ -164,7 +164,35 @@ def extract_squish(
                 variant[:, [0, -1], 2] = 0
                 yield variant
 
-    return collect_patterns(normalized_patches(), overlap, metadata)
+    library = collect_patterns(normalized_patches(augment_rot_reflect), overlap, metadata)
+    return with_source_grid(
+        library, normalized_patches(False), sample.motif.shape, periodic_input,
+        boundary_heights=sample.heights[[0, -1]],
+        boundary_widths=sample.widths[[0, -1]],
+    )
+
+
+def reconstruct_squish_input(library):
+    """Restore source geometry, including dimensions masked at its outer edges."""
+    source = library.metadata["source"]
+    adapter = RangeOutputAdapter()
+    encoded = adapter.reconstruct(library, library.source_grid)
+    interior = adapter.decode(encoded, library.metadata)
+    dimensions = []
+    for name, values, length in zip(
+        ("heights", "widths"), (interior.heights, interior.widths), source["shape"],
+    ):
+        boundary = np.asarray(source.get(f"boundary_{name}"), dtype=float)
+        if boundary.shape != (2,) or not np.isfinite(boundary).all() or np.any(boundary <= 0):
+            raise ValueError(f"source reconstruction requires finite positive boundary_{name}")
+        # For periodic input, the decoded interior includes the wrapped tail.
+        # The first source cell is still masked; retain its recorded dimension.
+        restored = np.r_[boundary[0], values, boundary[1]][:length]
+        if restored[-1] != boundary[1]:
+            raise ValueError(f"source boundary_{name} conflicts with reconstructed dimensions")
+        dimensions.append(restored)
+    h, w = source["shape"]
+    return RangeGeometry(encoded[:h, :w, 0], *dimensions)
 
 
 class RangeOutputAdapter:

@@ -5,7 +5,7 @@ import pytest
 
 from wfc import (
     PatternLibrary, RangeGeometry, RangeOutputAdapter, RangeRule, build_compatibility, encode_squish,
-    extract_sample, extract_squish, load_patches, load_squish, save_patches,
+    extract_sample, extract_squish, load_patches, load_squish, reconstruct_input, save_patches,
 )
 from wfc.cli import main
 from conftest import range_library
@@ -158,6 +158,63 @@ def test_periodic_squish_extraction_counts_wrapped_windows():
     library = extract_squish(sample, periodic_input=True)
     assert library.frequencies.sum() == sample.motif.size
     build_compatibility(library, RangeRule())
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+@pytest.mark.parametrize("augment", [False, True])
+@pytest.mark.parametrize("patch_size", [(3, 3), (3, 4), (4, 3)])
+def test_full_squish_input_roundtrip_including_exact_boundary_dimensions(
+    periodic, augment, patch_size, tmp_path,
+):
+    sample = RangeGeometry(
+        np.random.default_rng(19).integers(0, 2, (5, 6)),
+        np.array([341., 0.1, 0.10000000000000002, 3., 343.]),
+        np.array([121., 7., 5., 7., 7., 123.]),
+    )
+    library = extract_squish(sample, patch_size=patch_size, periodic_input=periodic,
+                             augment_rot_reflect=augment)
+    encoded, _ = encode_squish(sample, shared_dimensions=augment and patch_size[0] == patch_size[1])
+    if periodic:
+        encoded = np.pad(encoded, [(0, n - 1) for n in patch_size] + [(0, 0)], mode="wrap")
+    for y, x in np.ndindex(library.source_grid.shape):
+        expected = encoded[y:y + patch_size[0], x:x + patch_size[1]].copy()
+        expected[[0, -1], :, 1] = 0
+        expected[:, [0, -1], 2] = 0
+        np.testing.assert_array_equal(library.patterns[library.source_grid[y, x]], expected)
+    build_compatibility(library, RangeRule()).validate_grid(library.source_grid)
+    save_patches(tmp_path / "patches.npz", library)
+    restored = reconstruct_input(load_patches(tmp_path / "patches.npz"))
+    np.testing.assert_array_equal(restored.motif, sample.motif)
+    np.testing.assert_array_equal(restored.heights, sample.heights)
+    np.testing.assert_array_equal(restored.widths, sample.widths)
+    # Generated-grid decoding still drops its undefined wildcard border.
+    adapter = RangeOutputAdapter()
+    decoded = adapter.decode(adapter.reconstruct(library, library.source_grid), library.metadata)
+    if not periodic:
+        np.testing.assert_array_equal(decoded.motif, sample.motif[1:-1, 1:-1])
+        np.testing.assert_array_equal(decoded.heights, sample.heights[1:-1])
+        np.testing.assert_array_equal(decoded.widths, sample.widths[1:-1])
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (1, 2), (2, 1), (2, 2)])
+def test_small_periodic_squish_input_reconstruction(shape):
+    sample = RangeGeometry(np.arange(np.prod(shape)).reshape(shape) % 2,
+                           np.arange(1, shape[0] + 1, dtype=float),
+                           np.arange(11, shape[1] + 11, dtype=float))
+    restored = reconstruct_input(extract_squish(sample, periodic_input=True, augment_rot_reflect=True))
+    np.testing.assert_array_equal(restored.motif, sample.motif)
+    np.testing.assert_array_equal(restored.heights, sample.heights)
+    np.testing.assert_array_equal(restored.widths, sample.widths)
+
+
+@pytest.mark.parametrize("boundary", [None, [1.], [1., 0.], [1., 2.]])
+def test_source_reconstruction_rejects_missing_or_conflicting_squish_boundary(boundary):
+    from dataclasses import replace
+
+    library = extract_squish(RangeGeometry(**sample_arrays()), periodic_input=True)
+    metadata = {**library.metadata, "source": {**library.metadata["source"], "boundary_widths": boundary}}
+    with pytest.raises(ValueError, match="boundary_widths"):
+        reconstruct_input(replace(library, metadata=metadata))
 
 
 def test_bounding_boxes_default_to_top_left():

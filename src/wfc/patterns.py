@@ -1,6 +1,6 @@
 """Application-independent patch data and overlapping patch extraction."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from hashlib import sha256
 import json
@@ -10,7 +10,7 @@ from typing import Mapping
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
-from .validation import pair, positive_int, validate_frequencies
+from .validation import pair, positive_int, validate_frequencies, validate_grid
 
 
 def metadata_dict(value):
@@ -49,12 +49,15 @@ class PatternLibrary:
 
     The container does not select an adjacency rule or interpret channel values.
     Encoding metadata is used by output adapters, never by the solver.
+    Optional source_grid records original patch anchors at extraction stride 1;
+    metadata['source'] supplies its shape, boundary handling and decoding context.
     """
 
     patterns: np.ndarray
     frequencies: np.ndarray | None = None
     overlap: tuple[int, int] | None = None
     metadata: Mapping = field(default_factory=dict)
+    source_grid: np.ndarray | None = None
 
     def __post_init__(self):
         patterns = np.asarray(self.patterns)
@@ -74,7 +77,27 @@ class PatternLibrary:
         object.__setattr__(self, "patterns", patterns)
         object.__setattr__(self, "frequencies", frequencies)
         object.__setattr__(self, "overlap", overlap)
-        object.__setattr__(self, "metadata", freeze_metadata(self.metadata))
+        metadata = freeze_metadata(self.metadata)
+        object.__setattr__(self, "metadata", metadata)
+        if self.source_grid is not None:
+            grid = np.array(validate_grid(self.source_grid, len(patterns)), dtype=np.int64, copy=True)
+            source = metadata.get("source")
+            if not isinstance(source, Mapping):
+                raise ValueError("source_grid requires source metadata")
+            if not isinstance(source.get("shape"), tuple) or not isinstance(source.get("stride"), tuple):
+                raise ValueError("source shape and stride must each contain two integers")
+            shape = pair(source.get("shape"), "source shape")
+            if min(shape) < 1 or not isinstance(source.get("periodic_input"), bool):
+                raise ValueError("source requires a positive shape and boolean periodic_input")
+            if pair(source.get("stride"), "source stride") != (1, 1):
+                raise ValueError("source extraction stride must be (1, 1)")
+            expected = shape if source["periodic_input"] else tuple(
+                s - n + 1 for s, n in zip(shape, self.patch_size)
+            )
+            if grid.shape != expected:
+                raise ValueError("source_grid shape does not match source shape and patch size")
+            grid.setflags(write=False)
+            object.__setattr__(self, "source_grid", grid)
 
     @property
     def K(self):
@@ -146,6 +169,27 @@ def collect_patterns(patches, overlap=None, metadata=None):
     )
 
 
+def with_source_grid(library, patches, shape, periodic_input=False, **source_metadata):
+    """Record original-orientation windows against the final ordered library.
+
+    Lookup happens after augmentation/deduplication so it cannot change token
+    ordering or frequencies. Source windows always advance by one cell.
+    """
+    tokens = {patch.tobytes(): i for i, patch in enumerate(library.patterns)}
+    grid_shape = shape if periodic_input else tuple(
+        s - n + 1 for s, n in zip(shape, library.patch_size)
+    )
+    grid = np.fromiter(
+        (tokens[np.asarray(patch, dtype=library.patterns.dtype).tobytes()] for patch in patches),
+        dtype=np.int64,
+    )
+    source = dict(shape=shape, stride=(1, 1), periodic_input=bool(periodic_input), **source_metadata)
+    return replace(
+        library, source_grid=grid.reshape(grid_shape),
+        metadata={**library.metadata, "source": source},
+    )
+
+
 def extract_patches(
     sample, patch_size=3, overlap=None, periodic_input=False,
     augment_rot_reflect=False, metadata=None,
@@ -157,4 +201,8 @@ def extract_patches(
         for variant, _ in patch_variants(patch, augment_rot_reflect)
     )
     metadata = {**(metadata or {}), "augmentation": bool(augment_rot_reflect)}
-    return collect_patterns(patches, overlap, metadata)
+    library = collect_patterns(patches, overlap, metadata)
+    return with_source_grid(
+        library, patch_windows(sample, patch_size, periodic_input),
+        np.shape(sample)[:2], periodic_input,
+    )

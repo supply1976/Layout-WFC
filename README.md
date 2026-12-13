@@ -21,7 +21,7 @@ flowchart LR
     J --> K[Render / export]
 ```
 
-1. **Source → patches.** A `PatternLibrary` holds ordered `(K, Ny, Nx, C)` integer patches, frequencies, overlap and JSON metadata. Patches can be extracted from samples or loaded from a portable archive.
+1. **Source → patches.** A `PatternLibrary` holds ordered `(K, Ny, Nx, C)` integer patches, frequencies, overlap and JSON metadata. Extracted libraries also record an optional `source_grid` of original patch positions. Patches can be extracted from samples or loaded from a portable archive.
 2. **Patches + rule → table.** `OverlapRule` matches all channels exactly across overlaps. `RangeRule` matches motifs exactly and compares dimension IDs where both patches specify a nonzero value.
 3. **Table + frequencies → token grid.** Each solver receives `Solver(compatibility, frequencies=None)` and returns an `(H, W)` integer array of patch IDs. Omitted frequencies mean uniform weights. Solvers do not interpret inputs, patches, rule names or geometry.
 4. **Grid → reconstruction → decoding → visualization/export.** Output adapters assemble patches, interpret their channels, and save physical geometry or images. Saved grids can be rendered again without solving.
@@ -31,7 +31,7 @@ Optional candidate filters run after compatibility validation and before a grid 
 | Module | Responsibility |
 | --- | --- |
 | `src/wfc/patterns.py` | Generic patch library, windows, spatial transforms and deduplication |
-| `src/wfc/sources.py` | PNG reading, sample dispatch, portable patches and grid archives |
+| `src/wfc/sources.py` | PNG reading, sample dispatch, original-input reconstruction/TXT, portable patches and grid archives |
 | `src/wfc/archives.py` | Shared NPZ loading and consistent container/array parse errors |
 | `src/wfc/compatibility.py` | Rule interface, exact overlap rule, sparse tables and cache validation |
 | `src/wfc/solvers.py` | All four solvers, their shared infrastructure, registry and default |
@@ -103,7 +103,7 @@ Extraction options require `--sample`. `--patches` accepts only the portable for
 
 `--periodic-input` wraps sample boundaries during extraction; output boundaries are open. Augmentation uses eight transforms for square patches and four shape-preserving transforms for rectangular patches. PNG supports 8-bit grayscale, RGB and RGBA, normalizing bilevel/palette/grayscale-alpha input and preserving transparency.
 
-`--start-token ID` pins the top-left token. Explicit seeds increase by one per attempt; random seeds are recorded. The default budget is `1000 * num_outputs`; use `--max-attempts` to bound it. Contradictions after random choices trigger another attempt. WFC contradictions during initial propagation or propagation of a fixed start token stop immediately: no random choice has occurred, so changing seeds cannot help. The reason is printed and saved in `generation_summary.txt`.
+`--start-token ID` pins the top-left token. IDs are **0-based**; `input_grid.txt` shows their positions in the original input (see below). Explicit seeds increase by one per attempt; random seeds are recorded. The default budget is `1000 * num_outputs`; use `--max-attempts` to bound it. Contradictions after random choices trigger another attempt. WFC contradictions during initial propagation or propagation of a fixed start token stop immediately: no random choice has occurred, so changing seeds cannot help. The reason is printed and saved in `generation_summary.txt`.
 
 Generation defaults to **uniform weights** for every source and solver. Enable `--use-original-weight True` to use the original patch occurrence counts, including augmentation counts when extraction used augmentation. `--use-original-weight False` explicitly selects uniform weights; the flag alone is shorthand for `True`. Boolean values are case-insensitive. When reusing `--patches`, the flag selects the archive's stored frequencies. Original frequencies are always preserved in `patches.npz`, including runs generated with uniform weights.
 
@@ -221,6 +221,48 @@ python scripts/pattern_to_gds.py outputs/GENERATE_RUN/squish_patterns/pattern_se
   --output geometry.oas
 ```
 
+## Original input token grid and start tokens
+
+Every `generate --sample ...` run saves **`input_grid.txt`** before solving, including `--grid-only` runs and runs that later contradict. It contains the original input's patch IDs, while `grids.npz` contains generated grids. The same source grid and reconstruction metadata are preserved in `patches.npz`; reusing that archive with `--patches` writes the TXT again.
+
+The matrix uses the final library's **0-based token IDs**, in the original input orientation. Rows and columns are also 0-based, with the origin at the top-left: `grid[y, x]` is the ID of the patch whose top-left corner is at input cell `(y, x)`. Repeated patches share IDs. Augmentation can change IDs but does not rotate or enlarge the source grid. Changing uniform/original weights does not change its IDs.
+
+For input shape `(rows, cols)` and patch size `(Ny, Nx)`:
+
+| Extraction | Source token matrix shape |
+| --- | --- |
+| Nonperiodic | `(rows - Ny + 1, cols - Nx + 1)` |
+| Periodic | `(rows, cols)`; patches at the edges wrap around |
+
+Source extraction always uses **stride 1**, including PNG libraries whose generation overlap is overridden. This source matrix must therefore be reconstructed using `reconstruct_input(library)`, which uses the recorded extraction layout. Generated grids still use the library's generation stride.
+
+For `layout_002.npz` with nonperiodic 3×3 patches, `input_grid.txt` is **28×29** and the original motif is **30×31**. Squish patches discard boundary dimensions during wildcard masking, so source metadata additionally records the original first/last widths and heights. `reconstruct_input()` uses these values to restore the entire original geometry. Generated output decoding continues to remove the wildcard border; pinning a start token makes its local `(1, 1)` cell the first physical output cell.
+
+TXT headers are `#` comments containing source/grid shapes, patch size, extraction/generation strides, periodic/augmentation settings, the library fingerprint and JSON metadata (including dimension maps and source boundaries). Data rows contain only aligned integer IDs, so NumPy can read them directly:
+
+```python
+from pathlib import Path
+import numpy as np
+from wfc import load_patches, reconstruct_input
+
+run = Path("outputs/GENERATE_RUN")  # Use the directory printed by generate.
+ids = np.loadtxt(run / "input_grid.txt", dtype=np.int64, ndmin=2)
+library = load_patches(run / "patches.npz")
+np.testing.assert_array_equal(ids, library.source_grid)
+print("Start token for the patch anchored at row 10, column 15:", int(ids[10, 15]))
+
+original = reconstruct_input(library)
+# Squish: full RangeGeometry, including the original outer cells and dimensions.
+np.savez_compressed("restored_input.npz", motif=original.motif,
+                    widths=original.widths, heights=original.heights)
+```
+
+Pass the printed ID to `--start-token ID` and reuse that run's `--patches` archive to keep IDs consistent. A token identifies a patch, not a unique source position, and fixing it does not guarantee the requested output size is solvable. The TXT requires its matching ordered patch library; it does not embed patch contents.
+
+For PNG libraries, `reconstruct_input()` returns the loaded `(H, W, C)` pixel array, including PNG loader normalization; it does not reproduce the original file's compression or palette encoding. For generic `extract_patches` arrays, it returns the original channels with a singleton channel added to 2D inputs. Periodic reconstruction crops the wrapped extension back to the original shape.
+
+Older archives without source positions remain usable for generation. They print an informative message instead of writing a guessed matrix. Re-extract the original sample once to obtain source provenance; `reconstruct_input()` raises `ValueError` if it is absent. Python callers can inspect `library.source_grid` directly or use `save_input_grid(path, library)` without running a solver.
+
 ## Four solvers
 
 All implementations live in `src/wfc/solvers.py`. `DEFAULT_SOLVER = "wfc_enhanced"` is shared by the CLI and Python pipeline.
@@ -238,7 +280,8 @@ WFC solvers establish initial consistency and use weighted Shannon entropy to se
 
 A generation creates `output-dir/generate_HxW_TIMESTAMP/` containing:
 
-- `patches.npz`: ordered patches, frequencies, overlap and encoding metadata.
+- `patches.npz`: ordered patches, frequencies, overlap and encoding metadata, plus optional source grid/reconstruction metadata.
+- `input_grid.txt`: original input token positions and commented reconstruction metadata, when the library contains source provenance; saved before solver attempts.
 - `compatibility.npz`: sparse matrices, library fingerprint and rule identity.
 - `grids.npz`: successful `(B, H, W)` token grids, seeds and library fingerprint; present when at least one solve succeeds.
 - `generation_time_log.csv` and `generation_summary.txt`: attempted seeds, statuses, times, solver, rule and decoder.
@@ -299,6 +342,6 @@ python -m pytest -q -m 'not integration'
 python scripts/benchmark_wfc.py --output /tmp/wfc-benchmark.json
 ```
 
-Integration tests use `samples/bitmaps/` and `samples/squish_patterns/layout_002.npz`, skipping those optional local assets when absent. Unit tests generate their own sample arrays. Coverage includes source validation, exact dimension encoding, wildcard normalization and frequency aggregation, geometric augmentation, top-left coordinates, compatibility oracles, all four solvers, portable roundtrips, grid/cache binding and output-failure recovery.
+Integration tests use `samples/bitmaps/` and `samples/squish_patterns/layout_002.npz`, skipping those optional local assets when absent. Unit tests generate their own sample arrays. Coverage includes source validation, full original-input reconstruction and TXT/source-grid roundtrips, exact dimension encoding, wildcard normalization and frequency aggregation, geometric augmentation, top-left coordinates, compatibility oracles, all four solvers, portable roundtrips, grid/cache binding and output-failure recovery.
 
 The benchmark defaults to the squish sample, extracts 3×3 patches, and runs each enhanced solver/grid-size combination in a fresh process with uniform weights, matching generation defaults. It records extraction/build time, solving/reconstruction, attempted seeds and peak RSS. Initial contradictions stop immediately and record a reason; contradictions after random choices try the next seed. Exit status is nonzero if a case has no success or exceeds the 1 GiB memory target. Results depend on the sample, machine and seed sequence.
