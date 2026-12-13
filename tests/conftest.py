@@ -1,5 +1,7 @@
 import os
 from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -37,3 +39,18 @@ def incompatible_library():
 @pytest.fixture
 def sample_root():
     return ROOT
+
+
+@pytest.fixture
+def cli_process(tmp_path):
+    """Exercise the module entry point without requiring an editable install."""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT / "src"), env.get("PYTHONPATH"))))
+
+    def run(*arguments):
+        return subprocess.run(
+            [sys.executable, "-m", "wfc", *map(str, arguments)], cwd=tmp_path,
+            env=env, text=True, capture_output=True, timeout=30,
+        )
+
+    return run

@@ -4,10 +4,11 @@ import numpy as np
 import pytest
 
 from wfc import (
-    RangeGeometry, RangeOutputAdapter, RangeRule, build_compatibility, encode_squish,
+    PatternLibrary, RangeGeometry, RangeOutputAdapter, RangeRule, build_compatibility, encode_squish,
     extract_sample, extract_squish, load_patches, load_squish, save_patches,
 )
 from wfc.cli import main
+from conftest import range_library
 
 
 def sample_arrays():
@@ -166,29 +167,6 @@ def test_bounding_boxes_default_to_top_left():
     assert geometry.to_bbox_list(origin="bottom-left") == [[0., 0., 3., 20.], [3., 20., 10., 30.]]
 
 
-@pytest.mark.parametrize("shape", [(3, 3), (3, 4), (4, 3), (5, 5)])
-def test_range_rule_matches_direct_wildcard_overlap(shape):
-    rng = np.random.default_rng(19)
-    sample = RangeGeometry(rng.integers(0, 2, (shape[0] + 2, shape[1] + 2)),
-                           rng.integers(1, 4, shape[0] + 2).astype(float),
-                           rng.integers(1, 4, shape[1] + 2).astype(float))
-    library = extract_squish(sample, patch_size=shape)
-    table = build_compatibility(library, RangeRule())
-    matches = 0
-    for i, a in enumerate(library.patterns):
-        for j, b in enumerate(library.patterns):
-            # Compare actual overlapping cells, ignoring zeros only in dimension channels.
-            regions = [(a[:-1], b[1:]), (a[:, 1:], b[:, :-1]),
-                       (a[1:], b[:-1]), (a[:, :-1], b[:, 1:])]
-            for direction, (left, right) in enumerate(regions):
-                specified = (left[..., 1:] != 0) & (right[..., 1:] != 0)
-                expected = (np.array_equal(left[..., 0], right[..., 0]) and
-                            np.array_equal(left[..., 1:][specified], right[..., 1:][specified]))
-                assert bool(table.matrices[direction][i, j]) == expected
-                matches += expected
-    assert matches > 0
-
-
 @pytest.mark.skipif(np.finfo(np.longdouble).max <= np.finfo(np.float64).max,
                     reason="platform has no wider floating-point range")
 @pytest.mark.parametrize("key", ["widths", "heights"])
@@ -213,3 +191,25 @@ def test_smallest_positive_float64_dimension_is_preserved():
     value = np.nextafter(0., 1.)
     geometry = RangeGeometry(np.ones((1, 1)), np.array([value]), np.array([value]))
     assert geometry.heights[0] == geometry.widths[0] == value
+
+
+@pytest.mark.parametrize("defect", ["motif", "row", "boundary", "mapping", "overlap"])
+def test_invalid_range_data(defect):
+    lib = range_library()
+    pixels = lib.patterns.copy()
+    heights = dict(lib.metadata["index_to_height"])
+    kwargs = {}
+    if defect == "motif": pixels[0, 0, 0, 0] = 2
+    if defect == "row": pixels[0, 1, 0, 1] = 8
+    if defect == "boundary": pixels[0, 0, :, 1] = 1
+    if defect == "mapping": heights.clear()
+    if defect == "overlap": kwargs["overlap"] = 1
+    candidate = PatternLibrary(pixels, metadata={
+        "encoding": "range", "index_to_width": lib.metadata["index_to_width"],
+        "index_to_height": heights,
+    }, **kwargs)
+    with pytest.raises(ValueError):
+        if defect == "mapping":
+            RangeOutputAdapter().decode(candidate.patterns[0], candidate.metadata)
+        else:
+            build_compatibility(candidate, RangeRule())

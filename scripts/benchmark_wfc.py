@@ -11,7 +11,10 @@ import time
 SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC_DIR))
 
-from wfc import ContradictionError, RangeOutputAdapter, RangeRule, build_compatibility, extract_sample
+from wfc import (
+    ContradictionError, InitialContradictionError, RangeOutputAdapter, RangeRule,
+    build_compatibility, extract_sample,
+)
 from wfc.solvers import SOLVERS
 
 
@@ -20,13 +23,17 @@ def worker(args):
     lib = extract_sample(args.sample, patch_size=args.patch_size)
     table = build_compatibility(lib, RangeRule())
     build_seconds = time.perf_counter() - start
-    solver = SOLVERS[args.worker](table, lib.frequencies)
+    solver = SOLVERS[args.worker](table)
     size = args.sizes[0]
     successful_seed = None
+    stop_reason = None
     start = time.perf_counter()
     for seed in range(args.max_attempts):
         try:
             grid = solver.solve(size, size, seed=seed)
+        except InitialContradictionError as exc:
+            stop_reason = str(exc)
+            break
         except ContradictionError:
             continue
         table.validate_grid(grid)
@@ -37,12 +44,12 @@ def worker(args):
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     peak_mib = rss / (1024**2 if sys.platform == "darwin" else 1024)
     return dict(
-        solver=args.worker, grid_size=[size, size], patch_size=lib.patch_size,
+        solver=args.worker, weights="uniform", grid_size=[size, size], patch_size=lib.patch_size,
         pattern_count=lib.K, compatibility_entries=sum(m.nnz for m in table.matrices),
         compatibility_bytes=sum(m.data.nbytes + m.indices.nbytes + m.indptr.nbytes for m in table.matrices),
         load_and_build_seconds=build_seconds, solve_and_reconstruct_seconds=time.perf_counter() - start,
         attempts=seed + 1, contradictions=seed if successful_seed is not None else seed + 1,
-        successful_seed=successful_seed, peak_rss_mib=peak_mib,
+        successful_seed=successful_seed, stop_reason=stop_reason, peak_rss_mib=peak_mib,
     )
 
 

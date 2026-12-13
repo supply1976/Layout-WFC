@@ -1,8 +1,6 @@
 """All NPZ entry points report container failures as ordinary input errors."""
 
 import struct
-import subprocess
-import sys
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import numpy as np
@@ -13,7 +11,6 @@ from wfc import (
     load_patches, load_squish, save_grids, save_patches,
 )
 from wfc.cli import main
-from conftest import ROOT
 
 
 def damage_archive(path, damage, entry):
@@ -82,14 +79,47 @@ def test_npz_parse_errors_are_consistent_in_api_and_cli(kind, damage, tmp_path, 
 
 
 @pytest.mark.parametrize("content", [b"", b"PK\x03\x04broken"])
-def test_cli_process_returns_input_error_without_traceback(content, tmp_path):
+def test_cli_process_returns_input_error_without_traceback(content, tmp_path, cli_process):
     path = tmp_path / "broken.npz"
     path.write_bytes(content)
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/run.py"), "generate", "--sample", str(path),
-         "--rule", "range", "--output-dir", str(tmp_path / "outputs")],
-        text=True, capture_output=True, timeout=30,
-    )
+    result = cli_process("generate", "--sample", path, "--rule", "range",
+                         "--output-dir", tmp_path / "outputs")
     assert result.returncode == 2
     assert "invalid NPZ archive" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("kind", ["patches", "grids", "compatibility"])
+def test_non_array_metadata_is_an_input_error(kind, tmp_path, cli_process):
+    library = PatternLibrary(np.zeros((1, 1, 1, 1), dtype=np.uint8),
+                             metadata={"encoding": "pixels"})
+    patches = tmp_path / "patches.npz"
+    save_patches(patches, library)
+    bad = tmp_path / "bad.npz"
+    # A valid ZIP can contain bytes instead of the scalar NPY metadata array.
+    with ZipFile(bad, "w") as archive:
+        archive.writestr("metadata.npy", b"not an NPY array")
+    if kind == "patches":
+        read = lambda: load_patches(bad)
+        args = ["generate", "--patches", bad]
+    elif kind == "grids":
+        read = lambda: load_grids(bad, library)
+        args = ["render", "--patches", patches, "--grids", bad]
+    else:
+        read = lambda: CompatibilityTable.load(bad, library)
+        args = ["generate", "--patches", patches, "--compatibility", bad]
+    with pytest.raises(ValueError, match="invalid .*archive"):
+        read()
+    result = cli_process(*args, "--output-dir", tmp_path / "outputs")
+    assert result.returncode == 2
+    assert "invalid" in result.stderr and "archive" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert not (tmp_path / "outputs").exists()
+
+
+def test_npy_disguised_as_npz(tmp_path):
+    path = tmp_path / "invalid.npz"
+    with path.open("wb") as file:
+        np.save(file, np.arange(3))
+    with pytest.raises(ValueError, match="NPZ archive"):
+        load_patches(path)

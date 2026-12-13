@@ -8,7 +8,8 @@ import time
 import numpy as np
 
 from .outputs import OutputAdapter
-from .solvers import DEFAULT_SOLVER, SOLVERS, ContradictionError
+from .filters import CandidateFilter
+from .solvers import DEFAULT_SOLVER, SOLVERS, ContradictionError, InitialContradictionError
 from .sources import load_grids, save_grids, save_patches
 from .validation import pair, positive_int, validate_grid_batch
 
@@ -19,6 +20,7 @@ class GenerationResult:
     successes: int
     requested: int
     attempts: int
+    rejected: int = 0
 
     @property
     def complete(self):
@@ -38,14 +40,17 @@ def generate(
     library, compatibility, output_dir, *, output: OutputAdapter | None = None,
     solver_name=DEFAULT_SOLVER, output_size=(2, 2), num_outputs=1, seed=None,
     start_token=None, max_attempts=None, use_original_weight=False,
-    show_plots=False, report=print,
+    candidate_filter: CandidateFilter | None = None, show_plots=False, report=print,
 ):
     """Save library-bound grids, optionally followed by explicit output stages.
 
     Python callers supply an output adapter to visualize results; output=None
-    produces only reusable numeric artifacts. Only solver contradictions retry.
+    produces only reusable numeric artifacts. Contradictions after random
+    choices retry; contradictions during initialization stop immediately.
     Weights are uniform unless use_original_weight=True; saved patches always
     retain their original frequencies.
+    An optional candidate filter rejects complete grids without changing the
+    library, compatibility table, or solver weights. Rejections consume attempts.
     """
     num_outputs = positive_int(num_outputs, "num_outputs")
     max_attempts = positive_int(
@@ -63,6 +68,7 @@ def generate(
     seed = int(seed) if seed is not None else None
     if seed is not None and seed + max_attempts - 1 > np.iinfo(np.int64).max:
         raise ValueError("seed plus attempt budget must fit in a signed 64-bit integer")
+    assess = candidate_filter.prepare(library, (H, W)) if candidate_filter is not None else None
     weight_mode = "from input" if use_original_weight else "uniform"
     augmentation = library.metadata.get("augmentation")
     augmentation_mode = (
@@ -70,6 +76,8 @@ def generate(
         else "unknown (not recorded in patches metadata)"
     )
     settings = f"Weights: {weight_mode}\nAugmentation: {augmentation_mode}"
+    if candidate_filter is not None:
+        settings += f"\nCandidate filter: {candidate_filter.description}"
     report(settings)
     if solver_name == "mrf":
         report("MRF applies weights to the first cell; subsequent choices are uniform.")
@@ -81,7 +89,11 @@ def generate(
     used_seeds = set()
     grids, seeds = [], []
     attempts, duration = 0, 0.0
+    rejected = 0
+    stop_reason = None
     fields = ["output_index", "attempt", "seed", "duration_sec", "status", "error"]
+    if assess is not None:
+        fields.append("selection")
     try:
         with (output_dir / "generation_time_log.csv").open("w", newline="") as log:
             writer = csv.DictWriter(log, fieldnames=fields)
@@ -105,10 +117,21 @@ def generate(
                     compatibility.validate_grid(grid)
                     if grid.shape != (H, W):
                         raise ValueError("solver returned an unexpected grid shape")
-                    grids.append(grid)
-                    seeds.append(current_seed)
+                    if assess is not None:
+                        assessment = assess(grid)
+                        row["selection"] = assessment.details
+                        if not assessment.accepted:
+                            row["status"] = "rejected"
+                            rejected += 1
+                    if row["status"] == "success":
+                        grids.append(grid)
+                        seeds.append(current_seed)
                 except ContradictionError as exc:
                     row.update(status="contradiction", error=str(exc))
+                    if isinstance(exc, InitialContradictionError):
+                        stop_reason = str(exc)
+                        report(f"Stopped: {stop_reason}")
+                        break
                 except Exception as exc:
                     row.update(status="error", error=f"{type(exc).__name__}: {exc}")
                     raise
@@ -118,10 +141,13 @@ def generate(
                     writer.writerow(row)
                     log.flush()
                 if row["status"] == "success":
+                    selection = f"; {row['selection']}" if assess is not None else ""
                     report(
                         f"[{len(grids)}/{num_outputs}] success on attempt {attempt}, "
-                        f"seed={current_seed}",
+                        f"seed={current_seed}{selection}",
                     )
+                elif row["status"] == "rejected":
+                    report(f"Rejected attempt {attempt}, seed={current_seed}: {row['selection']}")
                 if len(grids) == num_outputs:
                     break
     finally:
@@ -136,11 +162,15 @@ def generate(
             f"Decoder: {output.name if output is not None else 'grid-only'}\n"
             f"{settings}\n"
         )
+        if stop_reason is not None:
+            summary += f"Stopped: {stop_reason}\n"
+        if assess is not None:
+            summary += f"Rejected candidates: {rejected}\n"
         (output_dir / "generation_summary.txt").write_text(summary)
     report(f"Saved {len(grids)}/{num_outputs} grids after {attempts} attempts to {output_dir}")
     if output is not None and grids:
         render_grids(library, grids, seeds, output_dir, output=output, show_plots=show_plots)
-    return GenerationResult(output_dir, len(grids), num_outputs, attempts)
+    return GenerationResult(output_dir, len(grids), num_outputs, attempts, rejected)
 
 
 def render_grids(library, grids, seeds, output_dir, *, output, show_plots=False):

@@ -7,6 +7,7 @@ import sys
 import time
 
 from .applications.range_patterns import RangeOutputAdapter, RangeRule
+from .applications.diversity import RangeDiversityFilter
 from .compatibility import CompatibilityTable, OverlapRule, build_compatibility
 from .outputs import PixelOutputAdapter
 from .pipeline import OutputError, generate, render_saved_grids
@@ -67,6 +68,9 @@ def parse_args(argv=None):
     gen.add_argument("--start-token", type=int, help="Pin a token at the top-left cell")
     gen.add_argument("--num-outputs", type=int, default=1)
     gen.add_argument("--max-attempts", type=int, help="Total attempt budget (default: 1000 times num-outputs)")
+    gen.add_argument("--min-distinct-rows", type=int, help="Squish: accept motifs with at least this many different rows")
+    gen.add_argument("--min-distinct-cols", type=int, help="Squish: accept motifs with at least this many different columns")
+    gen.add_argument("--unique-motifs", action="store_true", help="Squish: reject exact motif duplicates within this batch")
     gen.add_argument("--grid-only", action="store_true", help="Save grids, patches, and table without output decoding or plotting")
     render = commands.add_parser("render", help="Reconstruct and visualize saved token grids without solving", allow_abbrev=False)
     render.add_argument("--grids", type=Path, required=True)
@@ -87,6 +91,8 @@ def parse_args(argv=None):
             parser.error("output-size and num-outputs must be positive")
         if args.max_attempts is not None and args.max_attempts < 1:
             parser.error("--max-attempts must be positive")
+        if any(n is not None and n < 1 for n in (args.min_distinct_rows, args.min_distinct_cols)):
+            parser.error("--min-distinct-rows and --min-distinct-cols must be positive")
         if args.seed is not None and not 0 <= args.seed <= 2**63 - 1:
             parser.error("--seed must be between 0 and 2**63-1")
     return args
@@ -121,6 +127,15 @@ def main(argv=None):
         if args.seed is not None and args.seed + budget - 1 > 2**63 - 1:
             raise ValueError("seed plus attempt budget must fit in a signed 64-bit integer")
         output = None if args.grid_only else resolve_decoder(args.decoder, library)
+        candidate_filter = None
+        if args.min_distinct_rows is not None or args.min_distinct_cols is not None or args.unique_motifs:
+            if library.metadata.get("encoding") != "range":
+                raise ValueError("motif diversity options require squish/range patches")
+            candidate_filter = RangeDiversityFilter(
+                min_distinct_rows=args.min_distinct_rows or 1,
+                min_distinct_cols=args.min_distinct_cols or 1,
+                unique_motifs=args.unique_motifs,
+            )
         started = time.perf_counter()
         if args.compatibility:
             expected_rule = RULES[args.rule]() if args.rule else None
@@ -137,6 +152,7 @@ def main(argv=None):
             solver_name=args.solver, output_size=args.output_size, num_outputs=args.num_outputs,
             seed=args.seed, start_token=args.start_token, max_attempts=args.max_attempts,
             use_original_weight=args.use_original_weight, show_plots=args.show_plots,
+            candidate_filter=candidate_filter,
         )
         return 0 if result.complete else 1
     except (ValueError, OSError, OutputError) as exc:

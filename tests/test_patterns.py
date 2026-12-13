@@ -2,8 +2,7 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from wfc import PatternLibrary, RangeOutputAdapter, RangeRule, build_compatibility, extract_png, load_patches
-from conftest import range_library
+from wfc import PatternLibrary, extract_png
 
 
 def test_extraction_frequencies_and_periodic_input(tmp_path):
@@ -63,33 +62,3 @@ def test_library_copies_inputs():
     assert lib.fingerprint == before
     with pytest.raises(ValueError):
         lib.patterns[:] = 7
-
-
-def test_npy_disguised_as_npz(tmp_path):
-    path = tmp_path / "invalid.npz"
-    with path.open("wb") as file:
-        np.save(file, np.arange(3))
-    with pytest.raises(ValueError, match="NPZ archive"):
-        load_patches(path)
-
-
-@pytest.mark.parametrize("defect", ["motif", "row", "boundary", "mapping", "overlap"])
-def test_invalid_range_data(defect):
-    lib = range_library()
-    pixels = lib.patterns.copy()
-    heights = dict(lib.metadata["index_to_height"])
-    kwargs = {}
-    if defect == "motif": pixels[0, 0, 0, 0] = 2
-    if defect == "row": pixels[0, 1, 0, 1] = 8
-    if defect == "boundary": pixels[0, 0, :, 1] = 1
-    if defect == "mapping": heights.clear()
-    if defect == "overlap": kwargs["overlap"] = 1
-    candidate = PatternLibrary(pixels, metadata={
-        "encoding": "range", "index_to_width": lib.metadata["index_to_width"],
-        "index_to_height": heights,
-    }, **kwargs)
-    with pytest.raises(ValueError):
-        if defect == "mapping":
-            RangeOutputAdapter().decode(candidate.patterns[0], candidate.metadata)
-        else:
-            build_compatibility(candidate, RangeRule())

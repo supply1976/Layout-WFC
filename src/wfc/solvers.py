@@ -16,7 +16,11 @@ DEFAULT_SOLVER = "wfc_enhanced"
 
 
 class ContradictionError(RuntimeError):
-    """No valid completion remains for this attempt; another seed may succeed."""
+    """No valid completion remains for this attempt."""
+
+
+class InitialContradictionError(ContradictionError):
+    """Constraints fail before random choices; retrying seeds cannot help."""
 
 
 class BaseSolver(ABC):
@@ -87,9 +91,15 @@ class WaveSolver(BaseSolver):
     def solve(self, H, W, seed=None, start_token=None):
         H, W, rng = self._validate_request(H, W, seed, start_token)
         wave = np.ones((H, W, self.K), dtype=bool)
-        state = self._initialize(wave)
-        if start_token is not None:
-            self._collapse(wave, state, 0, 0, start_token)
+        try:
+            state = self._initialize(wave)
+            if start_token is not None:
+                self._collapse(wave, state, 0, 0, start_token)
+        except ContradictionError as exc:
+            raise InitialContradictionError(
+                f"constraints are inconsistent before random choices for {H}x{W} tokens"
+                f" (start_token={start_token}); changing the seed cannot help: {exc}"
+            ) from exc
         while (observation := self._observe(wave, rng)) is not None:
             self._collapse(wave, state, *observation)
         return self._finish(np.argmax(wave, axis=2))

@@ -1,16 +1,17 @@
 import csv
-import subprocess
-import sys
 
 import numpy as np
 from PIL import Image
 import pytest
+from scipy import sparse
 
-from wfc import build_compatibility, PixelOutputAdapter, RangeOutputAdapter, ContradictionError, PatternLibrary, WFCSolverEnhanced
+from wfc import (
+    build_compatibility, CompatibilityTable, ContradictionError, InitialContradictionError,
+    PatternLibrary, WFCSolverEnhanced,
+)
 from wfc.cli import main
 from wfc.pipeline import generate
 from wfc.solvers import DEFAULT_SOLVER, SOLVERS
-from conftest import range_library, ROOT
 
 
 def test_png_cli_saves_image_and_grids(tmp_path):
@@ -54,23 +55,12 @@ def test_range_cli_dispatch_and_artifact_roundtrip(tmp_path):
     assert plt.get_fignums() == before
 
 
-@pytest.mark.parametrize("mode", ["png", "patterns"])
 def test_generate_uses_enhanced_solver_by_default(
-    mode, tmp_path, independent_library, monkeypatch,
+    tmp_path, independent_library, monkeypatch,
 ):
     assert DEFAULT_SOLVER == "wfc_enhanced"
     assert SOLVERS[DEFAULT_SOLVER] is WFCSolverEnhanced
     library = independent_library
-    if mode == "patterns":
-        source = range_library()
-        patterns = source.patterns[:1].copy()
-        patterns[..., 0] = 1
-        library = PatternLibrary(
-            patterns, metadata=source.metadata,
-        )
-    from wfc import RangeRule
-    rule = RangeRule() if mode == "patterns" else None
-    output = RangeOutputAdapter() if mode == "patterns" else PixelOutputAdapter()
     calls = []
 
     class TrackingSolver(WFCSolverEnhanced):
@@ -80,8 +70,7 @@ def test_generate_uses_enhanced_solver_by_default(
 
     monkeypatch.setitem(SOLVERS, DEFAULT_SOLVER, TrackingSolver)
     result = generate(
-        library, build_compatibility(library, rule), tmp_path / mode,
-        output=output, seed=0, max_attempts=1,
+        library, build_compatibility(library), tmp_path / "run", seed=0, max_attempts=1,
     )
     assert result.complete
     assert calls == [(2, 2, 0, None)]
@@ -122,17 +111,25 @@ def test_unexpected_error_is_not_retried(tmp_path, independent_library, monkeypa
     assert "implementation error" in (run / "generation_time_log.csv").read_text()
 
 
-def test_script_returns_nonzero_on_exhaustion(tmp_path):
+def test_cli_process_stops_on_initial_contradiction(tmp_path, cli_process):
     source = tmp_path / "sample.png"
     Image.fromarray(np.array([[0, 255], [255, 0]], dtype=np.uint8)).save(source)
-    command = [sys.executable, str(ROOT / "scripts/run.py"), "generate", "--sample", str(source), "--patch-size", "2", "--output-size", "1", "2", "--max-attempts", "2", "--output-dir", str(tmp_path / "output")]
-    result = subprocess.run(command, text=True, capture_output=True, timeout=30)
+    result = cli_process("generate", "--sample", source, "--patch-size", "2",
+                         "--output-size", "1", "2", "--max-attempts", "2",
+                         "--output-dir", tmp_path / "output")
     assert result.returncode == 1, result.stderr
-    assert "0/1 grids after 2 attempts" in result.stdout
+    assert "0/1 grids after 1 attempts" in result.stdout
+    assert "changing the seed cannot help" in result.stdout
+    run = next((tmp_path / "output").glob("generate_*"))
+    assert "Stopped: constraints are inconsistent" in (run / "generation_summary.txt").read_text()
+    with (run / "generation_time_log.csv").open() as log:
+        rows = list(csv.DictReader(log))
+    assert len(rows) == 1 and rows[0]["status"] == "contradiction"
+    assert not (run / "grids.npz").exists()
 
 
 @pytest.mark.parametrize("arguments", [["--patch-size", "2"], ["--augment-rot-reflect"], ["--periodic-input"]])
-def test_mode_specific_flags_rejected(arguments, tmp_path):
+def test_extraction_flags_require_a_sample(arguments, tmp_path):
     with pytest.raises(SystemExit) as exc:
         main(["generate", "--patches", "missing.npz", "--output-dir", str(tmp_path), *arguments])
     assert exc.value.code == 2
@@ -221,3 +218,95 @@ def test_cli_reports_augmentation_from_sample_and_saved_patches(
     for text in (first, second):
         assert "Weights: uniform" in text
         assert f"Augmentation: {expected}\n" in text
+
+
+def noncommuting_table():
+    # Every token has support in each direction, so initial arc consistency
+    # passes. The two permutations disagree around a square for every token:
+    # pinning any cell exposes the contradiction.
+    library = PatternLibrary(np.arange(3).reshape(3, 1, 1, 1))
+    up = sparse.csr_matrix(np.eye(3, dtype=bool)[[0, 2, 1]])
+    right = sparse.csr_matrix(np.eye(3, dtype=bool)[[1, 0, 2]])
+    return library, CompatibilityTable((up, right, up.T, right.T), library.fingerprint)
+
+
+@pytest.mark.parametrize("solver_name", ["wfc", "wfc_enhanced", "wfc_enhanced2"])
+@pytest.mark.parametrize("cause", ["initial_domains", "fixed_start"])
+def test_initial_contradictions_stop_after_one_attempt(solver_name, cause, tmp_path):
+    library, table = noncommuting_table()
+    start_token = 0 if cause == "fixed_start" else None
+    if cause == "initial_domains":
+        matrix = sparse.csr_matrix((library.K, library.K), dtype=bool)
+        table = CompatibilityTable((matrix,) * 4, library.fingerprint)
+    solver = SOLVERS[solver_name](table)
+    for seed in (0, 1):
+        with pytest.raises(InitialContradictionError, match="changing the seed cannot help"):
+            solver.solve(2, 2, seed=seed, start_token=start_token)
+
+    messages = []
+    result = generate(
+        library, table, tmp_path / "run", solver_name=solver_name,
+        seed=0, start_token=start_token, max_attempts=20, report=messages.append,
+    )
+    assert not result.complete and result.attempts == 1
+    assert result.successes == 0
+    assert any("Stopped:" in message for message in messages)
+    assert "Stopped:" in (result.output_dir / "generation_summary.txt").read_text()
+    with (result.output_dir / "generation_time_log.csv").open() as log:
+        rows = list(csv.DictReader(log))
+    assert len(rows) == 1 and rows[0]["status"] == "contradiction"
+
+
+@pytest.mark.parametrize("solver_name", ["wfc", "wfc_enhanced", "wfc_enhanced2"])
+def test_contradictions_after_random_choices_still_retry(solver_name, tmp_path):
+    library, table = noncommuting_table()
+    with pytest.raises(ContradictionError) as error:
+        SOLVERS[solver_name](table).solve(2, 2, seed=0)
+    assert not isinstance(error.value, InitialContradictionError)
+
+    result = generate(library, table, tmp_path / "run", solver_name=solver_name,
+                      seed=0, max_attempts=3)
+    assert not result.complete and result.attempts == 3
+    assert "Stopped:" not in (result.output_dir / "generation_summary.txt").read_text()
+    with (result.output_dir / "generation_time_log.csv").open() as log:
+        rows = list(csv.DictReader(log))
+    assert [int(row["seed"]) for row in rows] == [0, 1, 2]
+    assert all(row["status"] == "contradiction" for row in rows)
+
+
+@pytest.mark.parametrize("scenario,attempts,successful_seed", [
+    ("success", 1, 0), ("initial_contradiction", 1, None), ("random_contradiction", 2, 1),
+])
+def test_benchmark_uses_uniform_weights_and_correct_retry_policy(
+    scenario, attempts, successful_seed, tmp_path, monkeypatch,
+):
+    import runpy
+    from types import SimpleNamespace
+    from conftest import ROOT
+
+    path = tmp_path / "sample.npz"
+    # Two occurrences of a single patch distinguish input weight 2 from uniform 1.
+    np.savez(path, motif=np.zeros((3, 4), dtype=np.uint8),
+             widths=np.ones(4), heights=np.ones(3))
+    calls = []
+
+    class BenchmarkSolver(WFCSolverEnhanced):
+        def solve(self, H, W, seed=None, start_token=None):
+            np.testing.assert_array_equal(self.frequencies, [1.])
+            calls.append(seed)
+            if scenario == "initial_contradiction":
+                raise InitialContradictionError("fixed contradiction")
+            if scenario == "random_contradiction" and seed == 0:
+                raise ContradictionError("random dead end")
+            return super().solve(H, W, seed=seed, start_token=start_token)
+
+    monkeypatch.setitem(SOLVERS, "wfc_enhanced", BenchmarkSolver)
+    worker = runpy.run_path(str(ROOT / "scripts/benchmark_wfc.py"))["worker"]
+    result = worker(SimpleNamespace(sample=path, patch_size=3, worker="wfc_enhanced",
+                                    sizes=[2], max_attempts=20))
+    assert result["weights"] == "uniform"
+    assert calls == list(range(attempts))
+    assert result["attempts"] == attempts
+    assert result["successful_seed"] == successful_seed
+    assert result["contradictions"] == attempts - (successful_seed is not None)
+    assert result["stop_reason"] == ("fixed contradiction" if scenario == "initial_contradiction" else None)

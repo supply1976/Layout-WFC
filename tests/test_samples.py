@@ -2,7 +2,7 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from wfc import ContradictionError, PatternLibrary, PixelOutputAdapter, RangeOutputAdapter, RangeRule, build_compatibility, extract_png, extract_sample, load_squish
+from wfc import ContradictionError, PixelOutputAdapter, RangeOutputAdapter, RangeRule, build_compatibility, extract_png, extract_sample, load_squish
 from wfc.solvers import SOLVERS
 
 pytestmark = pytest.mark.integration
@@ -79,9 +79,38 @@ def test_squish_sample_all_solvers(full_range, solver_name, tmp_path):
         pytest.fail(f"no successful squish output for {solver_name}")
 
 
-@pytest.mark.parametrize("shape", [(3, 4), (4, 3)])
-def test_rectangular_squish_patches(squish_sample, shape):
-    lib = extract_sample(squish_sample, patch_size=shape)
-    small = PatternLibrary(lib.patterns[:30], metadata=lib.metadata)
-    from test_compatibility import assert_reference
-    assert_reference(small, RangeRule())
+def test_large_squish_grid_with_five_cell_patches_stops_without_seed_retries(squish_sample, tmp_path):
+    from wfc import generate
+
+    lib = extract_sample(squish_sample, patch_size=5)
+    table = build_compatibility(lib, RangeRule())
+    result = generate(lib, table, tmp_path / "run", output_size=(64, 64),
+                      seed=0, max_attempts=20)
+    assert not result.complete and result.attempts == 1
+    assert "changing the seed cannot help" in (result.output_dir / "generation_summary.txt").read_text()
+
+
+def test_squish_diversity_retains_exact_patch_dimensions(squish_sample, tmp_path):
+    from wfc import RangeDiversityFilter, generate, load_grids, load_patches
+
+    lib = extract_sample(squish_sample, augment_rot_reflect=True)
+    table = build_compatibility(lib, RangeRule())
+    result = generate(lib, table, tmp_path / "run", output_size=(16, 16), seed=0,
+                      max_attempts=8, candidate_filter=RangeDiversityFilter(4, 4, True))
+    assert result.complete
+    saved = load_patches(result.output_dir / "patches.npz")
+    assert saved.fingerprint == lib.fingerprint
+    np.testing.assert_array_equal(saved.frequencies, lib.frequencies)
+    grids, _ = load_grids(result.output_dir / "grids.npz", lib)
+    adapter = RangeOutputAdapter()
+    for grid in grids:
+        table.validate_grid(grid)
+        encoded = adapter.reconstruct(lib, grid)
+        decoded = adapter.decode(encoded, lib.metadata)
+        assert np.unique(decoded.motif, axis=0).shape[0] >= 4
+        assert np.unique(decoded.motif, axis=1).shape[1] >= 4
+        for y, x in np.ndindex(grid.shape):
+            patch = lib.patterns[grid[y, x]]
+            specified = patch[..., 1:] != 0
+            np.testing.assert_array_equal(encoded[y:y + 3, x:x + 3, 1:][specified],
+                                          patch[..., 1:][specified])

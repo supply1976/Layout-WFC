@@ -73,7 +73,7 @@ def load_patches(path, overlap=None):
                 overlap if overlap is not None else data["overlap"].tolist(),
                 spec["library"],
             )
-    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+    except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid patches archive: expected patterns, freqs, overlap and JSON metadata") from exc
 
 
@@ -95,5 +95,5 @@ def load_grids(path, library):
             if metadata["fingerprint"] != library.fingerprint:
                 raise ValueError("grids do not match the ordered patches/layout")
             return validate_grid_batch(data["grids"], data["seeds"], library.K)
-    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+    except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid grids archive") from exc

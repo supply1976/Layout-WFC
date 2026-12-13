@@ -26,6 +26,8 @@ flowchart LR
 3. **Table + frequencies → token grid.** Each solver receives `Solver(compatibility, frequencies=None)` and returns an `(H, W)` integer array of patch IDs. Omitted frequencies mean uniform weights. Solvers do not interpret inputs, patches, rule names or geometry.
 4. **Grid → reconstruction → decoding → visualization/export.** Output adapters assemble patches, interpret their channels, and save physical geometry or images. Saved grids can be rendered again without solving.
 
+Optional candidate filters run after compatibility validation and before a grid is accepted. A rejected candidate consumes an attempt and generation tries another seed. This selection step does not change extraction, compatibility rules, solver weights, or dimension mappings.
+
 | Module | Responsibility |
 | --- | --- |
 | `src/wfc/patterns.py` | Generic patch library, windows, spatial transforms and deduplication |
@@ -36,6 +38,8 @@ flowchart LR
 | `src/wfc/outputs.py` | Output adapter interface and pixel reconstruction/decoding/rendering |
 | `src/wfc/applications/range_patterns.py` | Squish validation, encoding/extraction, range rule and physical output |
 | `src/wfc/pipeline.py` | Generation, retries, persistence and independent output stages |
+| `src/wfc/filters.py` | Application-independent candidate assessment/filter interface |
+| `src/wfc/applications/diversity.py` | Squish motif diversity and duplicate acceptance criteria |
 | `src/wfc/cli.py` | Compose sources, rules, solvers and output adapters |
 | `src/wfc/validation.py` | Shared integer, frequency and token-grid validation |
 
@@ -49,7 +53,7 @@ wfc generate --help
 wfc render --help
 ```
 
-Without installing, replace `wfc` with `python scripts/run.py`, or use `PYTHONPATH=src python -m wfc`.
+Without installing, use `PYTHONPATH=src python -m wfc` from the repository root.
 
 ```bash
 # Standard pixel overlap: 32×32 tokens, 3×3 patches, 34×34 output pixels.
@@ -92,12 +96,14 @@ Replace `GENERATE_RUN` with the directory printed by `generate`.
 | `--solver` | `wfc_enhanced` |
 | `--use-original-weight [True\|False]` | Default `False`: all tokens have uniform weight. `True` (or the flag alone) uses original extraction frequencies. |
 | `--output-size H W`, `--num-outputs` | Default `2 2` token cells, one output |
+| `--min-distinct-rows N`, `--min-distinct-cols N` | Squish only: minimum distinct binary motif rows/columns in each accepted output; disabled by default |
+| `--unique-motifs` | Squish only: reject exact motif duplicates within this batch; disabled by default |
 
 Extraction options require `--sample`. `--patches` accepts only the portable format produced by `save_patches` or a generation run. Both sources use the same rule/solver/output interfaces. The source does not automatically choose a compatibility rule. Unknown encoding metadata requires an explicit decoder or `--grid-only`.
 
 `--periodic-input` wraps sample boundaries during extraction; output boundaries are open. Augmentation uses eight transforms for square patches and four shape-preserving transforms for rectangular patches. PNG supports 8-bit grayscale, RGB and RGBA, normalizing bilevel/palette/grayscale-alpha input and preserving transparency.
 
-`--start-token ID` pins the top-left token. Explicit seeds increase by one per attempt; random seeds are recorded. The default budget is `1000 * num_outputs`; use `--max-attempts` to bound it. Only solver contradictions trigger another attempt.
+`--start-token ID` pins the top-left token. Explicit seeds increase by one per attempt; random seeds are recorded. The default budget is `1000 * num_outputs`; use `--max-attempts` to bound it. Contradictions after random choices trigger another attempt. WFC contradictions during initial propagation or propagation of a fixed start token stop immediately: no random choice has occurred, so changing seeds cannot help. The reason is printed and saved in `generation_summary.txt`.
 
 Generation defaults to **uniform weights** for every source and solver. Enable `--use-original-weight True` to use the original patch occurrence counts, including augmentation counts when extraction used augmentation. `--use-original-weight False` explicitly selects uniform weights; the flag alone is shorthand for `True`. Boolean values are case-insensitive. When reusing `--patches`, the flag selects the archive's stored frequencies. Original frequencies are always preserved in `patches.npz`, including runs generated with uniform weights.
 
@@ -147,6 +153,49 @@ For each extracted patch:
 
 Four CSR adjacency matrices are built using edge signatures. Opposite directions are transposes. Memory scales with compatible pairs; universally compatible libraries can still have quadratically many edges.
 
+### Squish diversity and patch size
+
+Uniform token weights do not make valid output geometries equally likely, and a different seed does not guarantee a different kind of shape. Every row shares one height and every column shares one width. Matching those IDs can therefore constrain patches across an entire output row or column. Larger patches retain longer sequences of exact dimensions as well as larger motif neighborhoods, often leaving fewer ways to recombine them.
+
+For the local `layout_002.npz` sample, tested with `wfc_enhanced`, uniform weights, a 64×64 token grid, seeds 0–2, and no augmentation or periodic input:
+
+| Patch size | Extracted tokens | Observed limitation |
+| --- | --- | --- |
+| 3 | 569 | Two successful attempts produced stripes with only 2–3 distinct motif rows; one attempt contradicted |
+| 4 | 750 | Initial propagation left only 36 candidates at the central cell; all three outputs repeated strip-like motifs |
+| 5 | 702 | The downward compatibility graph is acyclic, with a longest path of 26 tokens; a height of 64 is impossible for every seed |
+
+`--periodic-input` adds patches crossing the input boundary. In these tests, patch sizes 4 and 5 then generated repeated copies of the sample, often after just one random collapse. This enables repetition but does not by itself create new arrangements.
+
+`--augment-rot-reflect` expands the allowed patch library and can increase variety. With patch size 3, the same three seeds all succeeded, but repetitive regions remained. Use this as a starting point for exploration, not a guarantee of diverse layouts:
+
+```bash
+wfc generate --sample samples/squish_patterns/layout_002.npz \
+  --rule range --patch-size 3 --augment-rot-reflect \
+  --output-size 64 64 --num-outputs 3 --seed 0 --max-attempts 20 \
+  --output-dir outputs
+```
+
+Changing weights only changes selection among compatible tokens; it cannot add missing transitions. To search for varied outputs while retaining exact widths and heights, use candidate acceptance criteria:
+
+```bash
+wfc generate --sample samples/squish_patterns/layout_002.npz \
+  --rule range --patch-size 3 --augment-rot-reflect \
+  --output-size 64 64 --num-outputs 3 \
+  --min-distinct-rows 8 --min-distinct-cols 8 --unique-motifs \
+  --seed 0 --max-attempts 20 --output-dir outputs
+```
+
+Every candidate is still solved as a complete three-channel patch grid. The filter reconstructs it, checks agreement of the dimension IDs, removes the wildcard border, and counts distinct **binary motif** rows and columns. A straight stripe pattern has repeated rows or columns; these thresholds reject it. `--unique-motifs` additionally rejects an identical motif already accepted in this run, even when its physical dimensions differ. Rotations, reflections and translations are not normalized for this comparison.
+
+In a local run of this command, five attempts produced three accepted outputs: seed 0 was rejected (11 distinct rows, 7 columns), seed 3 contradicted, and seeds 1, 2 and 4 passed with row/column counts of 55/19, 17/50 and 44/26. Every specified dimension ID in every placed patch was checked against the reconstructed output. These counts describe the measured run, not a guarantee for other samples or software environments.
+
+These criteria measure repetition, not semantic shape quality, and do not guarantee every accepted pair looks very different. They preserve all existing constraints and keep the default uniform solver weights. They select a subset of the solver's valid candidates; they do not separate shape generation from dimension assignment, quantize dimensions, or manufacture new patches. The same options work with saved range `--patches`, cached compatibility tables, all four solvers, and `--grid-only`.
+
+Rejected candidates and solver contradictions both consume `--max-attempts`. Rejections are reported with row/column counts, recorded as `rejected` in `generation_time_log.csv`, and counted in `generation_summary.txt`. The CSV's optional `selection` column also records counts for accepted candidates. Only accepted grids are saved/rendered. Exhausting the budget returns status 1 and preserves partial results. Increasing the budget searches more seeds but cannot overcome an impossible compatibility table, such as the nonperiodic 5×5 example above.
+
+Use patch size 3 and augmentation when the allowed transformations suit the application, request several outputs, and choose explicit acceptance thresholds. For stricter patch sizes or a fixed unaugmented library, lower the requested output size or supply additional compatible sample data if the search cannot meet those thresholds.
+
 ## Reconstruction and physical output
 
 `--output-size H W` counts tokens. For pixel patches `(Ny, Nx)` with overlap `(Oy, Ox)`, the reconstructed image size is:
@@ -183,7 +232,7 @@ All implementations live in `src/wfc/solvers.py`. `DEFAULT_SOLVER = "wfc_enhance
 | `wfc_enhanced2` / `WFCSolverEnhanced2` | AC-4 with 32-bit support counters, updated when candidates are removed | Avoids repeated support calculations at the cost of more counter memory |
 | `mrf` / `MRFSolver` | Greedy row-major sampling constrained by upper/left neighbors; weighted first cell, uniform subsequent choices | Simple sequential generation that can reach a dead end |
 
-WFC solvers establish initial consistency and use weighted Shannon entropy to select cells. All four validate completed grids. Repeating a seed with the same solver, table, frequencies and settings is deterministic within the same software environment; different solvers need not produce the same grids or success rates.
+WFC solvers establish initial consistency and use weighted Shannon entropy to select cells. All four validate completed grids. Repeating a seed with the same solver, table, frequencies and settings is deterministic within the same software environment; different solvers need not produce the same grids or success rates. `InitialContradictionError`, a subclass of `ContradictionError`, identifies WFC failures before random observation, including an incompatible fixed start token. Other contradictions remain retryable because the solver has not proved that a different sequence of choices must fail.
 
 ## Artifacts and recovery
 
@@ -203,7 +252,7 @@ Seeds must be unique within a grid batch because output filenames use the seed. 
 
 Library fingerprints bind ordered patch bytes, shape, dtype and overlap. Frequencies and decoder metadata are excluded so weights or physical mappings can be changed without altering token meaning. Grid loading and compatibility reuse reject mismatched libraries. Tables additionally record rule name/version/parameters. Unsupported archive schema versions are rejected. Mapping keys in JSON metadata are strings.
 
-Exit status: **0** for complete generation/render, **1** for attempt exhaustion, **2** for argument/input/I/O or output-stage errors. Unexpected solver implementation errors propagate. The default CLI is headless; `--show-plots` enables interactive viewing, with figures closed afterwards.
+Exit status: **0** for complete generation/render, **1** for attempt exhaustion or an initial contradiction, **2** for argument/input/I/O or output-stage errors. Unexpected solver implementation errors propagate. The default CLI is headless; `--show-plots` enables interactive viewing, with figures closed afterwards.
 
 ## Python API
 
@@ -238,6 +287,8 @@ library = extract_squish(sample, patch_size=(3, 4))  # Mask each patch, then cou
 
 Python `generate(..., use_original_weight=False)` also defaults to uniform weights. Set `use_original_weight=True` to use `library.frequencies`. For direct solver calls, explicitly pass `WFCSolverEnhanced(table, library.frequencies)` to enable the same input weighting.
 
+Python callers can pass `candidate_filter=RangeDiversityFilter(min_distinct_rows=8, min_distinct_cols=8, unique_motifs=True)` to `generate`. `GenerationResult.rejected` reports the number of complete candidates rejected by selection. A filter's `prepare(library, output_size)` validates the request and creates fresh per-run state, so reusing a filter object does not carry duplicate history into another batch. Custom filters implement `CandidateFilter` and return `CandidateAssessment(accepted, details)`; unexpected filter errors stop generation and preserve earlier accepted grids.
+
 Custom adjacency rules implement `CompatibilityRule` in `wfc.compatibility`: `name`, positive integer `version`, JSON-compatible `parameters`, and `build(library)` returning reciprocal boolean `(K, K)` matrices in `[UP, RIGHT, DOWN, LEFT]` order. Pass the rule to `build_compatibility`; no solver changes are needed. Custom output interpretations implement `OutputAdapter` in `wfc.outputs`. Constraints without patches can use a bare `CompatibilityTable(matrices)` directly with a solver.
 
 ## Tests and benchmarks
@@ -250,4 +301,4 @@ python scripts/benchmark_wfc.py --output /tmp/wfc-benchmark.json
 
 Integration tests use `samples/bitmaps/` and `samples/squish_patterns/layout_002.npz`, skipping those optional local assets when absent. Unit tests generate their own sample arrays. Coverage includes source validation, exact dimension encoding, wildcard normalization and frequency aggregation, geometric augmentation, top-left coordinates, compatibility oracles, all four solvers, portable roundtrips, grid/cache binding and output-failure recovery.
 
-The benchmark defaults to the squish sample, extracts 3×3 patches, and runs each enhanced solver/grid-size combination in a fresh process. It records extraction/build time, solving/reconstruction, attempted seeds and peak RSS. Exit status is nonzero if a case has no success or exceeds the 1 GiB memory target. Results depend on the sample, machine and seed sequence.
+The benchmark defaults to the squish sample, extracts 3×3 patches, and runs each enhanced solver/grid-size combination in a fresh process with uniform weights, matching generation defaults. It records extraction/build time, solving/reconstruction, attempted seeds and peak RSS. Initial contradictions stop immediately and record a reason; contradictions after random choices try the next seed. Exit status is nonzero if a case has no success or exceeds the 1 GiB memory target. Results depend on the sample, machine and seed sequence.
