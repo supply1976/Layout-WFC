@@ -1,4 +1,4 @@
-"""Bounded generation, artifact persistence, and attempt reporting."""
+"""Generate token grids first; reconstruct, decode, and render them independently."""
 
 import csv
 from dataclasses import dataclass
@@ -7,9 +7,10 @@ import time
 
 import numpy as np
 
-from .patterns import pair, positive_int
-from .renderer import PNGRenderer, RangePatternRenderer
+from .outputs import OutputAdapter
 from .solvers import DEFAULT_SOLVER, SOLVERS, ContradictionError
+from .sources import load_grids, save_grids, save_patches
+from .validation import pair, positive_int, validate_grid_batch
 
 
 @dataclass(frozen=True)
@@ -24,61 +25,62 @@ class GenerationResult:
         return self.successes == self.requested
 
 
-def generate(
-    library,
-    compatibility,
-    output_dir,
-    *,
-    solver_name=DEFAULT_SOLVER,
-    output_size=(2, 2),
-    num_outputs=1,
-    seed=None,
-    start_token=None,
-    max_attempts=None,
-    show_plots=False,
-    report=print,
-):
-    """Generate into a new directory. Preserve completed artifacts on failure.
+class OutputError(RuntimeError):
+    """An output stage failed after token generation; saved grids can be rendered again."""
 
-    Only ContradictionError causes a retry. Seeds increment from the specified
-    seed, or are drawn from a local random generator and always recorded.
+    def __init__(self, stage, index, error):
+        self.stage = stage
+        self.index = index
+        super().__init__(f"{stage} failed for output {index}: {error}")
+
+
+def generate(
+    library, compatibility, output_dir, *, output: OutputAdapter | None = None,
+    solver_name=DEFAULT_SOLVER, output_size=(2, 2), num_outputs=1, seed=None,
+    start_token=None, max_attempts=None, use_original_weight=False,
+    show_plots=False, report=print,
+):
+    """Save library-bound grids, optionally followed by explicit output stages.
+
+    Python callers supply an output adapter to visualize results; output=None
+    produces only reusable numeric artifacts. Only solver contradictions retry.
+    Weights are uniform unless use_original_weight=True; saved patches always
+    retain their original frequencies.
     """
     num_outputs = positive_int(num_outputs, "num_outputs")
     max_attempts = positive_int(
-        1000 * num_outputs if max_attempts is None else max_attempts, "max_attempts"
+        1000 * num_outputs if max_attempts is None else max_attempts, "max_attempts",
     )
     H, W = pair(output_size, "output_size")
+    compatibility.validate_library(library)
     if solver_name not in SOLVERS:
         raise ValueError(f"unknown solver {solver_name!r}")
-    solver = SOLVERS[solver_name](library, compatibility)
+    if not isinstance(use_original_weight, (bool, np.bool_)):
+        raise ValueError("use_original_weight must be True or False")
+    frequencies = library.frequencies if use_original_weight else None
+    solver = SOLVERS[solver_name](compatibility, frequencies)
     solver._validate_request(H, W, seed, start_token)
     seed = int(seed) if seed is not None else None
     if seed is not None and seed + max_attempts - 1 > np.iinfo(np.int64).max:
         raise ValueError("seed plus attempt budget must fit in a signed 64-bit integer")
+    weight_mode = "from input" if use_original_weight else "uniform"
+    augmentation = library.metadata.get("augmentation")
+    augmentation_mode = (
+        "enabled" if augmentation is True else "disabled" if augmentation is False
+        else "unknown (not recorded in patches metadata)"
+    )
+    settings = f"Weights: {weight_mode}\nAugmentation: {augmentation_mode}"
+    report(settings)
+    if solver_name == "mrf":
+        report("MRF applies weights to the first cell; subsequent choices are uniform.")
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=False)
+    save_patches(output_dir / "patches.npz", library)
     compatibility.save(output_dir / "compatibility.npz")
-    if library.mode == "png":
-        np.savez_compressed(
-            output_dir / "extracted_patterns.npz",
-            patterns=library.patterns,
-            freqs=library.frequencies,
-            overlap=library.overlap,
-        )
-        renderer = PNGRenderer(library)
-        image_dir = output_dir / "images"
-    else:
-        renderer = RangePatternRenderer(
-            library.patterns, library.index_to_width, library.index_to_height,
-            context_size=20,
-        )
-        image_dir = output_dir / "pattern_images"
-    image_dir.mkdir()
     rng = np.random.default_rng()
-    grids, seeds, encoded_patterns = [], [], []
-    figures = []
-    attempts = 0
-    duration = 0.0
+    used_seeds = set()
+    grids, seeds = [], []
+    attempts, duration = 0, 0.0
     fields = ["output_index", "attempt", "seed", "duration_sec", "status", "error"]
     try:
         with (output_dir / "generation_time_log.csv").open("w", newline="") as log:
@@ -87,9 +89,12 @@ def generate(
             for attempt in range(1, max_attempts + 1):
                 attempts = attempt
                 current_seed = (
-                    int(seed + attempt - 1) if seed is not None
+                    seed + attempt - 1 if seed is not None
                     else int(rng.integers(0, np.iinfo(np.int64).max))
                 )
+                while current_seed in used_seeds:
+                    current_seed = int(rng.integers(0, np.iinfo(np.int64).max))
+                used_seeds.add(current_seed)
                 started = time.perf_counter()
                 row = dict(
                     output_index=len(grids), attempt=attempt, seed=current_seed,
@@ -97,29 +102,9 @@ def generate(
                 )
                 try:
                     grid = solver.solve(H, W, seed=current_seed, start_token=start_token)
-                    if library.mode == "png":
-                        image = renderer.render(grid)
-                        image.save(image_dir / f"image_seed{current_seed}.png")
-                        if show_plots:
-                            import matplotlib.pyplot as plt
-
-                            fig, ax = plt.subplots()
-                            ax.imshow(image, cmap="gray" if image.mode == "L" else None)
-                            ax.set_title(f"WFC output, seed={current_seed}")
-                            ax.axis("off")
-                            figures.append(fig)
-                    else:
-                        import matplotlib.pyplot as plt
-
-                        encoded = renderer.grid_to_encoded_pattern(grid)
-                        fig, _ = renderer.plot_output_pattern(
-                            encoded, current_seed, savedir=image_dir
-                        )
-                        if show_plots:
-                            figures.append(fig)
-                        else:
-                            plt.close(fig)
-                        encoded_patterns.append(encoded)
+                    compatibility.validate_grid(grid)
+                    if grid.shape != (H, W):
+                        raise ValueError("solver returned an unexpected grid shape")
                     grids.append(grid)
                     seeds.append(current_seed)
                 except ContradictionError as exc:
@@ -135,46 +120,93 @@ def generate(
                 if row["status"] == "success":
                     report(
                         f"[{len(grids)}/{num_outputs}] success on attempt {attempt}, "
-                        f"seed={current_seed}"
+                        f"seed={current_seed}",
                     )
                 if len(grids) == num_outputs:
                     break
     finally:
+        # Persist successes before any reconstruction, decoding, or plotting.
         if grids:
-            np.savez_compressed(
-                output_dir / "grids.npz", grids=np.stack(grids),
-                seeds=np.array(seeds, dtype=np.int64),
-            )
-        if encoded_patterns:
-            patterns = np.stack(encoded_patterns)
-            filename = (
-                f"wfc_outputs_{patterns.shape[1]}x{patterns.shape[2]}"
-                f"_{len(patterns)}_patterns.npz"
-            )
-            np.savez_compressed(
-                output_dir / filename,
-                patterns=patterns, seeds=np.array(seeds, dtype=np.int64),
-                index_to_width=dict(renderer.index_to_width),
-                index_to_height=dict(renderer.index_to_height),
-            )
+            save_grids(output_dir / "grids.npz", grids, seeds, library)
         rate = len(grids) / attempts if attempts else 0.0
         summary = (
             f"Total attempts: {attempts}\nSuccesses: {len(grids)}/{num_outputs}\n"
             f"Success rate: {rate:.4f}\nDuration: {duration:.3f} seconds\n"
-            f"Solver: {solver_name}\nMode: {library.mode}\n"
+            f"Solver: {solver_name}\nRule: {compatibility.rule_name}\n"
+            f"Decoder: {output.name if output is not None else 'grid-only'}\n"
+            f"{settings}\n"
         )
         (output_dir / "generation_summary.txt").write_text(summary)
+    report(f"Saved {len(grids)}/{num_outputs} grids after {attempts} attempts to {output_dir}")
+    if output is not None and grids:
+        render_grids(library, grids, seeds, output_dir, output=output, show_plots=show_plots)
+    return GenerationResult(output_dir, len(grids), num_outputs, attempts)
+
+
+def render_grids(library, grids, seeds, output_dir, *, output, show_plots=False):
+    """Run explicit output stages on supplied arrays, without creating a solver."""
+    grids, seeds = validate_grid_batch(grids, seeds, library.K)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    figures = []
+    completed = False
+    try:
+        with (output_dir / "render_log.csv").open("w", newline="") as log:
+            writer = csv.DictWriter(
+                log, fieldnames=["output_index", "seed", "stage", "duration_sec", "status", "error"],
+            )
+            writer.writeheader()
+
+            def step(stage, index, seed, operation):
+                started = time.perf_counter()
+                row = dict(output_index=index, seed=seed, stage=stage, status="success", error="")
+                try:
+                    return operation()
+                except Exception as exc:
+                    row.update(status="error", error=f"{type(exc).__name__}: {exc}")
+                    raise OutputError(stage, index, exc) from exc
+                finally:
+                    row["duration_sec"] = time.perf_counter() - started
+                    writer.writerow(row)
+                    log.flush()
+
+            for index, (grid, seed) in enumerate(zip(grids, seeds)):
+                reconstructed = step(
+                    "reconstruct", index, seed, lambda: output.reconstruct(library, grid),
+                )
+                decoded = step(
+                    "decode", index, seed, lambda: output.decode(reconstructed, library.metadata),
+                )
+                figure = step(
+                    "render", index, seed,
+                    lambda: output.render(decoded, int(seed), output_dir, show_plots),
+                )
+                if figure is not None:
+                    figures.append(figure)
+                step(
+                    "export", index, seed,
+                    lambda: output.export(decoded, int(seed), output_dir),
+                )
+                # Release arrays before reconstructing the next output. Interactive
+                # figures are deliberately kept until plt.show() at the end.
+                del reconstructed, decoded, figure
+            completed = True
+    finally:
         if figures:
             import matplotlib.pyplot as plt
 
             try:
-                if show_plots:
+                if show_plots and completed:
                     plt.show()
             finally:
-                for fig in figures:
-                    plt.close(fig)
-    report(
-        f"Saved {len(grids)}/{num_outputs} outputs after {attempts} attempts "
-        f"to {output_dir}"
-    )
-    return GenerationResult(output_dir, len(grids), num_outputs, attempts)
+                for figure in figures:
+                    plt.close(figure)
+    return output_dir
+
+
+def render_saved_grids(grids_path, library, output_dir, *, output, show_plots=False):
+    """Check the saved library binding before reconstructing a saved grid batch."""
+    grids, seeds = load_grids(grids_path, library)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=False)
+    return render_grids(library, grids, seeds, output_dir, output=output, show_plots=show_plots)

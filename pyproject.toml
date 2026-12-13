@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "range-pattern-wfc"
-version = "0.2.0"
+version = "0.3.0"
 description = "Overlapping pixel and encoded range-pattern Wave Function Collapse"
 readme = "README.md"
 requires-python = ">=3.10"

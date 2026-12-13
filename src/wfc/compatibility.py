@@ -1,22 +1,24 @@
-"""Sparse, mode-aware adjacency construction and validated persistence."""
+"""Application-independent sparse adjacency tables and explicit rule builders."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
+from typing import Mapping, Protocol
 
 import numpy as np
 from scipy import sparse
 
-from .patterns import PatternLibrary
+from .archives import open_npz
+from .patterns import freeze_metadata, metadata_dict
+from .validation import positive_int, validate_grid
 
-# All coordinates throughout the package are (y, x).
 UP, RIGHT, DOWN, LEFT = range(4)
 DIRECTIONS = ((-1, 0), (0, 1), (1, 0), (0, -1))
 OPPOSITE = (DOWN, LEFT, UP, RIGHT)
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
-def _edge(array, direction, overlap):
+def edge(array, direction, overlap):
     oy, ox = overlap
     if direction == UP:
         return array[:oy]
@@ -27,35 +29,89 @@ def _edge(array, direction, overlap):
     return array[:, array.shape[1] - ox:]
 
 
-def _signature(pattern, direction, library):
-    if library.mode == "png":
-        return (_edge(pattern, direction, library.overlap).tobytes(),)
-    motif = _edge(pattern[..., 0], direction, library.overlap).tobytes()
-    inner = pattern[1:-1, 1:-1, 1:]
-    overlap = tuple(o - 2 for o in library.overlap)
-    if direction in (UP, DOWN) and overlap[0] == 0:
-        dimensions = inner[..., 1]  # vertical neighbors share widths
-    elif direction in (LEFT, RIGHT) and overlap[1] == 0:
-        dimensions = inner[..., 0]  # horizontal neighbors share heights
-    else:
-        dimensions = _edge(inner, direction, overlap)
-    return motif, dimensions.tobytes()
+def matrices_from_signatures(library, signature):
+    """Build reciprocal CSR adjacency for rules expressed as matching edge keys."""
+    matrices = [None] * 4
+    for direction in (UP, RIGHT):
+        groups = defaultdict(list)
+        for j, pattern in enumerate(library.patterns):
+            groups[signature(pattern, OPPOSITE[direction])].append(j)
+        groups = {key: np.asarray(values, dtype=np.int32) for key, values in groups.items()}
+        empty = np.empty(0, dtype=np.int32)
+        rows = [groups.get(signature(p, direction), empty) for p in library.patterns]
+        indptr = np.zeros(library.K + 1, dtype=np.int64)
+        np.cumsum([len(row) for row in rows], out=indptr[1:])
+        indices = np.concatenate(rows)
+        matrix = sparse.csr_matrix(
+            (np.ones(len(indices), dtype=bool), indices, indptr),
+            shape=(library.K, library.K),
+        )
+        matrices[direction] = matrix
+        matrices[OPPOSITE[direction]] = matrix.T.tocsr()
+    return tuple(matrices)
+
+
+class CompatibilityRule(Protocol):
+    name: str
+    version: int
+    parameters: Mapping
+
+    def build(self, library):
+        """Return four reciprocal adjacency matrices for this ordered library."""
+        ...
+
+
+class OverlapRule:
+    """Exact equality of all channels in the overlapping patch regions."""
+
+    name = "overlap"
+    version = 1
+    parameters = {}
+
+    def build(self, library):
+        return matrices_from_signatures(
+            library, lambda p, d: edge(p, d, library.overlap).tobytes(),
+        )
+
+
+def rule_identity(rule):
+    return dict(name=rule.name, version=rule.version, parameters=metadata_dict(rule.parameters))
+
+
+def build_compatibility(library, rule=None):
+    rule = OverlapRule() if rule is None else rule
+    return CompatibilityTable(
+        rule.build(library), library.fingerprint,
+        rule.name, rule.version, rule.parameters,
+    )
 
 
 @dataclass(frozen=True, eq=False)
 class CompatibilityTable:
-    """T[d][i, j] means token j may be in direction d from token i."""
+    """T[d][i, j] means token j may be in direction d from token i.
+
+    A bare table can be passed directly to any solver. A library fingerprint is
+    required only when binding it to patches for reconstruction or persistence.
+    """
 
     matrices: tuple
-    fingerprint: str
+    fingerprint: str | None = None
+    rule_name: str = "custom"
+    rule_version: int = 1
+    rule_parameters: Mapping = field(default_factory=dict)
 
     def __post_init__(self):
         if len(self.matrices) != 4:
             raise ValueError("compatibility requires four matrices")
-        matrices = []
         shape = self.matrices[0].shape
         if len(shape) != 2 or shape[0] == 0 or shape[0] != shape[1]:
             raise ValueError("compatibility matrices must be nonempty and square")
+        if not isinstance(self.rule_name, str) or not self.rule_name:
+            raise ValueError("rule_name must be a nonempty string")
+        positive_int(self.rule_version, "rule_version")
+        if self.fingerprint is not None and not isinstance(self.fingerprint, str):
+            raise ValueError("fingerprint must be a string or None")
+        matrices = []
         for matrix in self.matrices:
             if matrix.shape != shape:
                 raise ValueError("compatibility matrices must have identical shapes")
@@ -72,52 +128,30 @@ class CompatibilityTable:
             for array in (matrix.data, matrix.indices, matrix.indptr):
                 array.setflags(write=False)
         object.__setattr__(self, "matrices", tuple(matrices))
+        object.__setattr__(self, "rule_version", int(self.rule_version))
+        object.__setattr__(self, "rule_parameters", freeze_metadata(self.rule_parameters))
 
-    @classmethod
-    def build(cls, library: PatternLibrary):
-        matrices = [None] * 4
-        # Reverse adjacency is exactly the transpose: only build two directions.
-        for direction in (UP, RIGHT):
-            groups = defaultdict(list)
-            for j, pattern in enumerate(library.patterns):
-                groups[_signature(pattern, OPPOSITE[direction], library)].append(j)
-            groups = {key: np.asarray(values, dtype=np.int32) for key, values in groups.items()}
-            empty = np.empty(0, dtype=np.int32)
-            rows = [
-                groups.get(_signature(p, direction, library), empty)
-                for p in library.patterns
-            ]
-            indptr = np.zeros(library.K + 1, dtype=np.int64)
-            np.cumsum([len(row) for row in rows], out=indptr[1:])
-            indices = np.concatenate(rows)
-            matrix = sparse.csr_matrix(
-                (np.ones(len(indices), dtype=bool), indices, indptr),
-                shape=(library.K, library.K),
-            )
-            matrices[direction] = matrix
-            matrices[OPPOSITE[direction]] = matrix.T.tocsr()
-        return cls(tuple(matrices), library.fingerprint)
+    @property
+    def K(self):
+        return self.matrices[0].shape[0]
+
+    @property
+    def rule(self):
+        return dict(
+            name=self.rule_name, version=self.rule_version,
+            parameters=metadata_dict(self.rule_parameters),
+        )
 
     def validate_library(self, library):
-        if (
-            self.fingerprint != library.fingerprint
-            or self.matrices[0].shape != (library.K, library.K)
-        ):
-            raise ValueError("compatibility does not match the ordered patterns/settings; rebuild it")
+        if self.fingerprint != library.fingerprint or self.K != library.K:
+            raise ValueError("compatibility does not match the ordered patches/layout; rebuild it")
 
     def neighbors(self, direction, token):
         matrix = self.matrices[direction]
         return matrix.indices[matrix.indptr[token]:matrix.indptr[token + 1]]
 
     def validate_grid(self, grid):
-        grid = np.asarray(grid)
-        k = self.matrices[0].shape[0]
-        if (
-            grid.ndim != 2 or 0 in grid.shape
-            or not np.issubdtype(grid.dtype, np.integer)
-            or np.any(grid < 0) or np.any(grid >= k)
-        ):
-            raise ValueError("grid must be a nonempty integer matrix of valid token IDs")
+        grid = validate_grid(grid, self.K)
         for direction, source, target in (
             (RIGHT, grid[:, :-1], grid[:, 1:]),
             (DOWN, grid[:-1], grid[1:]),
@@ -128,51 +162,51 @@ class CompatibilityTable:
                 raise ValueError("grid contains incompatible adjacent patterns")
 
     def save(self, path):
-        metadata = {
-            "version": SCHEMA_VERSION, "fingerprint": self.fingerprint,
-            "K": self.matrices[0].shape[0],
-        }
-        payload = {"metadata": np.array(json.dumps(metadata))}
+        metadata = dict(
+            version=SCHEMA_VERSION, fingerprint=self.fingerprint, K=self.K,
+            rule=self.rule,
+        )
+        payload = {"metadata": np.array(json.dumps(metadata, allow_nan=False))}
         for d, matrix in enumerate(self.matrices):
             payload[f"indices_{d}"] = matrix.indices
             payload[f"indptr_{d}"] = matrix.indptr
         np.savez_compressed(path, **payload)
 
     @classmethod
-    def load(cls, path, library):
+    def load(cls, path, library=None, rule=None):
         try:
-            archive = np.load(path, allow_pickle=False)
-            if not isinstance(archive, np.lib.npyio.NpzFile):
-                raise ValueError("compatibility must be an NPZ archive; rebuild the table")
-            with archive as data:
-                if "metadata" not in data:
-                    raise ValueError("legacy compatibility format; rebuild the table")
+            with open_npz(path) as data:
                 metadata = json.loads(str(data["metadata"].item()))
                 if metadata["version"] != SCHEMA_VERSION:
                     raise ValueError("unsupported compatibility version; rebuild the table")
-                if (
-                    metadata["fingerprint"] != library.fingerprint
-                    or metadata["K"] != library.K
+                k = positive_int(metadata["K"], "cached token count")
+                if rule is not None and metadata["rule"] != rule_identity(rule):
+                    raise ValueError("cached compatibility rule does not match; rebuild it")
+                if library is not None and (
+                    metadata["fingerprint"] != library.fingerprint or k != library.K
                 ):
-                    raise ValueError("compatibility does not match the ordered patterns/settings; rebuild it")
+                    raise ValueError("compatibility does not match the ordered patches/layout; rebuild it")
                 matrices = []
                 for d in range(4):
                     indices, indptr = data[f"indices_{d}"], data[f"indptr_{d}"]
                     if (
-                        indices.ndim != 1 or indptr.shape != (library.K + 1,)
+                        indices.ndim != 1 or indptr.shape != (k + 1,)
                         or indices.dtype.kind not in "iu" or indptr.dtype.kind not in "iu"
                     ):
                         raise ValueError("invalid CSR arrays")
                     if (
                         indptr[0] != 0 or indptr[-1] != len(indices)
                         or np.any(indptr[1:] < indptr[:-1])
-                        or np.any(indices < 0) or np.any(indices >= library.K)
+                        or np.any(indices < 0) or np.any(indices >= k)
                     ):
                         raise ValueError("invalid CSR indices or offsets")
                     matrices.append(sparse.csr_matrix(
-                        (np.ones(len(indices), dtype=bool), indices, indptr),
-                        shape=(library.K, library.K),
+                        (np.ones(len(indices), dtype=bool), indices, indptr), shape=(k, k),
                     ))
-                return cls(tuple(matrices), metadata["fingerprint"])
-        except (KeyError, TypeError, json.JSONDecodeError) as exc:
+                spec = metadata["rule"]
+                return cls(
+                    tuple(matrices), metadata["fingerprint"],
+                    spec["name"], spec["version"], spec["parameters"],
+                )
+        except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as exc:
             raise ValueError("invalid compatibility archive; rebuild the table") from exc

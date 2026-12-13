@@ -21,7 +21,7 @@ def range_library(ny=3, nx=3):
     heights = rng.integers(1, 3, ny)
     widths = rng.integers(1, 3, nx)
     patterns = [encode(motif[y:y + ny, x:x + nx], heights[y:y + ny - 2], widths[x:x + nx - 2]) for y in range(3) for x in range(3)]
-    return PatternLibrary(np.stack(patterns), mode="patterns", index_to_width={1: 10., 2: 20.}, index_to_height={1: 15., 2: 25.})
+    return PatternLibrary(np.stack(patterns), metadata={"encoding": "range", "index_to_width": {1: 10., 2: 20.}, "index_to_height": {1: 15., 2: 25.}})
 
 
 @pytest.fixture

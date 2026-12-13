@@ -216,3 +216,5 @@ experiment/
 prototype/
 
 samples/
+# Retired local patch archive
+/input_samples/t5_128/encoded_patterns.npz

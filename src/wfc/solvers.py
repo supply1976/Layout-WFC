@@ -1,7 +1,7 @@
-"""WFC and greedy solvers for both pixel and encoded range-pattern inputs.
+"""WFC and greedy solvers for application-independent token adjacency tables.
 
-All solvers consume the same PatternLibrary and CompatibilityTable interfaces.
-The compatibility table supplies the mode-specific adjacency rules.
+All solvers consume a CompatibilityTable and optional token frequencies.
+They do not inspect patches, input sources, rule names, or output encodings.
 """
 
 from abc import ABC, abstractmethod
@@ -10,7 +10,7 @@ from collections import deque
 import numpy as np
 
 from .compatibility import DIRECTIONS, OPPOSITE, UP, RIGHT, DOWN, LEFT
-from .patterns import positive_int
+from .validation import positive_int, validate_frequencies
 
 DEFAULT_SOLVER = "wfc_enhanced"
 
@@ -22,11 +22,11 @@ class ContradictionError(RuntimeError):
 class BaseSolver(ABC):
     """Shared request validation, sampling weights, and result validation."""
 
-    def __init__(self, library, compatibility):
-        compatibility.validate_library(library)
-        self.lib = library
+    def __init__(self, compatibility, frequencies=None):
         self.compatibility = compatibility
-        self.weights = library.frequencies / library.frequencies.max()
+        self.K = compatibility.K
+        self.frequencies = validate_frequencies(frequencies, self.K)
+        self.weights = self.frequencies / self.frequencies.max()
         self.weight_logs = np.zeros_like(self.weights)
         np.log(self.weights, out=self.weight_logs, where=self.weights > 0)
         self.weight_logs *= self.weights
@@ -42,13 +42,13 @@ class BaseSolver(ABC):
         if start_token is not None and (
             isinstance(start_token, (bool, np.bool_))
             or not isinstance(start_token, (int, np.integer))
-            or not 0 <= start_token < self.lib.K
+            or not 0 <= start_token < self.K
         ):
-            raise ValueError(f"start_token must be in [0, {self.lib.K})")
+            raise ValueError(f"start_token must be in [0, {self.K})")
         return H, W, np.random.default_rng(seed)
 
     def _choose(self, allowed, rng):
-        local = self.lib.frequencies[allowed]
+        local = self.frequencies[allowed]
         local = local / local.max()
         return int(rng.choice(allowed, p=local / local.sum()))
 
@@ -86,7 +86,7 @@ class WaveSolver(BaseSolver):
 
     def solve(self, H, W, seed=None, start_token=None):
         H, W, rng = self._validate_request(H, W, seed, start_token)
-        wave = np.ones((H, W, self.lib.K), dtype=bool)
+        wave = np.ones((H, W, self.K), dtype=bool)
         state = self._initialize(wave)
         if start_token is not None:
             self._collapse(wave, state, 0, 0, start_token)
@@ -118,7 +118,7 @@ class WFCSolver(WaveSolver):
         self._propagate(wave, zip(*np.where(~wave.all(axis=2))))
 
     def _supported(self, possible, direction):
-        supported = np.zeros(self.lib.K, dtype=bool)
+        supported = np.zeros(self.K, dtype=bool)
         for token in possible:
             supported[self.compatibility.neighbors(direction, token)] = True
         return supported
@@ -158,7 +158,7 @@ class WFCSolverEnhanced(WFCSolver):
 
     def _supported(self, possible, direction):
         if len(possible) == 1:
-            supported = np.zeros(self.lib.K, dtype=bool)
+            supported = np.zeros(self.K, dtype=bool)
             supported[self.compatibility.neighbors(direction, possible[0])] = True
             return supported
         matrix = self.compatibility.matrices[direction]
@@ -242,21 +242,21 @@ class MRFSolver(BaseSolver):
         H, W, rng = self._validate_request(H, W, seed, start_token)
         grid = np.full((H, W), -1, dtype=np.int64)
         grid[0, 0] = (
-            self._choose(np.arange(self.lib.K), rng)
+            self._choose(np.arange(self.K), rng)
             if start_token is None else start_token
         )
         for y in range(H):
             for x in range(W):
                 if y == 0 and x == 0:
                     continue
-                possible = np.ones(self.lib.K, dtype=bool)
+                possible = np.ones(self.K, dtype=bool)
                 neighbors = (
                     (DOWN, grid[y - 1, x] if y else None),
                     (RIGHT, grid[y, x - 1] if x else None),
                 )
                 for direction, token in neighbors:
                     if token is not None:
-                        supported = np.zeros(self.lib.K, dtype=bool)
+                        supported = np.zeros(self.K, dtype=bool)
                         supported[self.compatibility.neighbors(direction, token)] = True
                         possible &= supported
                 allowed = np.flatnonzero(possible)

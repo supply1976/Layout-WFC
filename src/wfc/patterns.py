@@ -1,119 +1,80 @@
-"""Validated pattern data and the two supported input formats."""
+"""Application-independent patch data and overlapping patch extraction."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from hashlib import sha256
+import json
 from types import MappingProxyType
 from typing import Mapping
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
-from PIL import Image
+
+from .validation import pair, positive_int, validate_frequencies
 
 
-def positive_int(value, name):
-    if (
-        isinstance(value, (bool, np.bool_))
-        or not isinstance(value, (int, np.integer))
-        or value < 1
-    ):
-        raise ValueError(f"{name} must be a positive integer")
-    return int(value)
+def metadata_dict(value):
+    """Copy metadata into JSON-compatible values, normalizing mapping keys."""
+    if isinstance(value, Mapping):
+        return {str(k): metadata_dict(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return [metadata_dict(v) for v in value]
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
 
 
-def pair(value, name):
-    """Normalize an integer or pair without silently truncating floats."""
+def freeze_metadata(metadata):
+    copied = metadata_dict(metadata)
+    if not isinstance(copied, dict):
+        raise ValueError("metadata must be a mapping")
     try:
-        values = (value, value) if isinstance(value, (int, np.integer)) else tuple(value)
-    except TypeError as exc:
-        raise ValueError(f"{name} must be an integer or a pair of integers") from exc
-    if len(values) != 2 or any(
-        isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) for v in values
-    ):
-        raise ValueError(f"{name} must be an integer or a pair of integers")
-    return tuple(int(v) for v in values)
+        json.dumps(copied, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("metadata must contain finite JSON-compatible values") from exc
+
+    def freeze(value):
+        if isinstance(value, dict):
+            return MappingProxyType({k: freeze(v) for k, v in value.items()})
+        if isinstance(value, list):
+            return tuple(freeze(v) for v in value)
+        return value
+
+    return freeze(copied)
 
 
 @dataclass(frozen=True, eq=False)
 class PatternLibrary:
-    """Ordered (K, Ny, Nx, C) patches and their occurrence frequencies.
+    """Ordered (K, Ny, Nx, C) integer patches, frequencies, layout, and metadata.
 
-    Range channels are motif, height ID, width ID. Arrays and mappings are
-    copied so changes to caller-owned data cannot invalidate compatibility.
+    The container does not select an adjacency rule or interpret channel values.
+    Encoding metadata is used by output adapters, never by the solver.
     """
 
     patterns: np.ndarray
     frequencies: np.ndarray | None = None
     overlap: tuple[int, int] | None = None
-    mode: str = "png"
-    index_to_width: Mapping | None = None
-    index_to_height: Mapping | None = None
+    metadata: Mapping = field(default_factory=dict)
 
     def __post_init__(self):
-        p = np.asarray(self.patterns)
-        if p.ndim != 4 or any(n == 0 for n in p.shape):
+        patterns = np.asarray(self.patterns)
+        if patterns.ndim != 4 or 0 in patterns.shape:
             raise ValueError("patterns must be a nonempty (K, Ny, Nx, C) array")
-        if self.mode not in ("png", "patterns"):
-            raise ValueError("mode must be 'png' or 'patterns'")
-        if not np.issubdtype(p.dtype, np.integer) or np.any(p < 0):
+        if patterns.dtype.kind not in "iu" or np.any(patterns < 0):
             raise ValueError("patterns must contain nonnegative integers")
-        if self.mode == "png":
-            if p.shape[-1] not in (1, 3, 4) or np.any(p > 255):
-                raise ValueError("PNG patterns require 1, 3, or 4 channels of 8-bit pixels")
-            p = np.array(p, dtype=np.uint8, order="C", copy=True)
-        else:
-            if (
-                p.shape[-1] != 3 or min(p.shape[1:3]) < 3
-                or np.any(p > np.iinfo(np.int32).max)
-            ):
-                raise ValueError("range patterns require (K, Ny>=3, Nx>=3, 3) int32 values")
-            p = np.array(p, dtype=np.int32, order="C", copy=True)
-            self._validate_range(p)
-        ov = (
-            tuple(n - 1 for n in p.shape[1:3]) if self.overlap is None
+        patterns = np.array(patterns, order="C", copy=True)
+        overlap = (
+            tuple(n - 1 for n in patterns.shape[1:3]) if self.overlap is None
             else pair(self.overlap, "overlap")
         )
-        if any(o < 0 or o >= n for o, n in zip(ov, p.shape[1:3])):
+        if any(o < 0 or o >= n for o, n in zip(overlap, patterns.shape[1:3])):
             raise ValueError("overlap must satisfy 0 <= overlap < patch size on each axis")
-        if self.mode == "patterns" and ov != tuple(n - 1 for n in p.shape[1:3]):
-            raise ValueError("range patterns require maximum overlap (Ny-1, Nx-1)")
-        f = (
-            np.ones(len(p), dtype=np.float64) if self.frequencies is None
-            else np.array(self.frequencies, dtype=np.float64, copy=True)
-        )
-        if f.shape != (len(p),) or not np.all(np.isfinite(f)) or np.any(f <= 0):
-            raise ValueError("frequencies must have shape (K,) and contain finite positive values")
-        p.setflags(write=False)
-        f.setflags(write=False)
-        object.__setattr__(self, "patterns", p)
-        object.__setattr__(self, "frequencies", f)
-        object.__setattr__(self, "overlap", ov)
-        for name in ("index_to_width", "index_to_height"):
-            mapping = getattr(self, name)
-            if mapping is not None:
-                object.__setattr__(self, name, MappingProxyType(dict(mapping)))
-
-    def _validate_range(self, p):
-        if not np.all((p[..., 0] == 0) | (p[..., 0] == 1)):
-            raise ValueError("range motifs must be binary")
-        if (
-            not np.all(p[..., 1] == p[:, :, :1, 1])
-            or not np.all(p[..., 2] == p[:, :1, :, 2])
-        ):
-            raise ValueError("height IDs must be constant along rows and width IDs along columns")
-        if (
-            np.any(p[:, [0, -1], :, 1]) or np.any(p[:, :, [0, -1], 2])
-            or np.any(p[:, 1:-1, 1:-1, 1:] == 0)
-        ):
-            raise ValueError("range dimension IDs must be positive inside, with zero context boundaries")
-        for channel, name in ((1, "index_to_height"), (2, "index_to_width")):
-            mapping = getattr(self, name)
-            if not isinstance(mapping, Mapping):
-                raise ValueError(f"{name} must be a dimension mapping")
-            ids = np.unique(p[..., channel])
-            for key in ids[ids != 0]:
-                if key not in mapping or not np.isfinite(mapping[key]) or mapping[key] <= 0:
-                    raise ValueError(f"{name} is missing a finite positive dimension for ID {key}")
+        frequencies = validate_frequencies(self.frequencies, len(patterns))
+        patterns.setflags(write=False)
+        object.__setattr__(self, "patterns", patterns)
+        object.__setattr__(self, "frequencies", frequencies)
+        object.__setattr__(self, "overlap", overlap)
+        object.__setattr__(self, "metadata", freeze_metadata(self.metadata))
 
     @property
     def K(self):
@@ -129,85 +90,71 @@ class PatternLibrary:
 
     @cached_property
     def fingerprint(self):
+        """Bind token ordering and layout, independently of weights or encoding."""
         digest = sha256()
-        metadata = (self.mode, self.patterns.shape, self.patterns.dtype.str, self.overlap)
-        digest.update(repr(metadata).encode())
+        digest.update(repr((self.patterns.shape, self.patterns.dtype.str, self.overlap)).encode())
         digest.update(self.patterns.tobytes())
         return digest.hexdigest()
 
-    @classmethod
-    def from_png(
-        cls, path, patch_size=3, overlap=None, periodic_input=False,
-        augment_rot_reflect=False,
-    ):
-        ny, nx = pair(patch_size, "patch_size")
-        positive_int(ny, "patch height")
-        positive_int(nx, "patch width")
-        with Image.open(path) as image:
-            if image.format != "PNG":
-                raise ValueError("png mode requires a PNG image")
-            if image.mode in ("P", "PA", "LA"):
-                has_alpha = "A" in image.mode or "transparency" in image.info
-                image = image.convert("RGBA" if has_alpha else "RGB")
-            elif image.mode == "1":
-                image = image.convert("L")
-            elif "transparency" in image.info:
-                image = image.convert("RGBA")
-            if image.mode not in ("L", "RGB", "RGBA"):
-                raise ValueError(f"unsupported PNG pixel mode: {image.mode}; use an 8-bit image")
-            sample = np.array(image)
-        if sample.ndim == 2:
-            sample = sample[..., None]
-        if periodic_input:
-            sample = np.pad(sample, ((0, ny - 1), (0, nx - 1), (0, 0)), mode="wrap")
-        if ny > sample.shape[0] or nx > sample.shape[1]:
-            raise ValueError("patch size exceeds the image; reduce it or enable periodic input")
-        channels = sample.shape[-1]
-        windows = sliding_window_view(sample, (ny, nx, channels))
-        counts = {}
-        for row in windows:
-            for window in row:
-                patch = window[0]
-                variants = [patch]
-                if augment_rot_reflect:
-                    rotations = range(4) if ny == nx else (0, 2)
-                    variants = [np.rot90(patch, k) for k in rotations]
-                    variants += [np.flip(p, axis=1) for p in variants]
-                for variant in variants:
-                    key = variant.tobytes()
-                    counts[key] = counts.get(key, 0) + 1
-        patterns = np.stack([
-            np.frombuffer(k, dtype=np.uint8).reshape(ny, nx, channels) for k in counts
-        ])
-        return cls(patterns, np.array(list(counts.values())), overlap=overlap)
 
-    @classmethod
-    def from_npz(cls, path, pattern_rank="3x3_complete"):
-        """Read the existing object-dictionary archive; load only trusted NPZ files."""
-        if not str(path).lower().endswith(".npz"):
-            raise ValueError("patterns mode requires an .npz file")
-        archive = np.load(path, allow_pickle=True)
-        if not isinstance(archive, np.lib.npyio.NpzFile):
-            raise ValueError("patterns mode requires an NPZ archive")
-        with archive as data:
-            if pattern_rank not in data:
-                ranks = [k for k in data.files if k not in ("index_to_width", "index_to_height")]
-                raise ValueError(f"unknown pattern rank {pattern_rank!r}; available: {', '.join(ranks)}")
-            def dictionary(key):
-                value = data[key]
-                if value.shape != () or value.dtype != object:
-                    raise ValueError(f"archive entry {key!r} must contain a scalar dictionary")
-                value = value.item()
-                if not isinstance(value, Mapping):
-                    raise ValueError(f"archive entry {key!r} must contain a dictionary")
-                return value
+def patch_windows(sample, patch_size, periodic_input=False):
+    """Yield raw array windows in row-major order without interpreting channels."""
+    ny, nx = pair(patch_size, "patch_size")
+    positive_int(ny, "patch height")
+    positive_int(nx, "patch width")
+    sample = np.asarray(sample)
+    if sample.ndim == 2:
+        sample = sample[..., None]
+    if sample.ndim != 3 or 0 in sample.shape or sample.dtype.kind not in "iu":
+        raise ValueError("sample must be a nonempty integer (H, W) or (H, W, C) array")
+    if np.any(sample < 0):
+        raise ValueError("sample values must be nonnegative")
+    if periodic_input:
+        sample = np.pad(sample, ((0, ny - 1), (0, nx - 1), (0, 0)), mode="wrap")
+    if ny > sample.shape[0] or nx > sample.shape[1]:
+        raise ValueError("patch size exceeds the sample; reduce it or enable periodic input")
+    windows = sliding_window_view(sample, (ny, nx), axis=(0, 1))
+    for row in windows:
+        for window in row:
+            yield np.moveaxis(window, 0, -1)
 
-            try:
-                entry = dictionary(pattern_rank)
-                return cls(
-                    entry["patterns"], entry.get("freqs"), mode="patterns",
-                    index_to_width=dictionary("index_to_width"),
-                    index_to_height=dictionary("index_to_height"),
-                )
-            except (KeyError, AttributeError, TypeError) as exc:
-                raise ValueError("invalid range archive: expected patterns and dimension mapping dictionaries") from exc
+
+def patch_variants(patch, augment_rot_reflect=False):
+    """Yield (spatially transformed patch, quarter turns), preserving patch shape."""
+    if not augment_rot_reflect:
+        yield patch, 0
+        return
+    rotations = range(4) if patch.shape[0] == patch.shape[1] else (0, 2)
+    variants = [(np.rot90(patch, k), k) for k in rotations]
+    yield from variants
+    yield from ((np.flip(p, axis=1), k) for p, k in variants)
+
+
+def collect_patterns(patches, overlap=None, metadata=None):
+    """Deduplicate normalized patches in first-occurrence order and count them."""
+    counts, unique = {}, []
+    for patch in patches:
+        key = patch.tobytes()
+        if key not in counts:
+            unique.append(patch.copy())
+            counts[key] = 0
+        counts[key] += 1
+    if not unique:
+        raise ValueError("no patches were extracted")
+    return PatternLibrary(
+        np.stack(unique), np.array(list(counts.values())), overlap, metadata or {},
+    )
+
+
+def extract_patches(
+    sample, patch_size=3, overlap=None, periodic_input=False,
+    augment_rot_reflect=False, metadata=None,
+):
+    """Extract and count array windows with optional spatial augmentation."""
+    patches = (
+        variant
+        for patch in patch_windows(sample, patch_size, periodic_input)
+        for variant, _ in patch_variants(patch, augment_rot_reflect)
+    )
+    metadata = {**(metadata or {}), "augmentation": bool(augment_rot_reflect)}
+    return collect_patterns(patches, overlap, metadata)

@@ -1,14 +1,14 @@
 # Range-pattern WFC
 
-Wave Function Collapse with independent patch sources, adjacency rules, solvers, and output adapters. Standard pixel overlap WFC is the default: extract patches, match their overlapping pixels, and reconstruct an image. The range-pattern application reuses the same patch container and solvers with its own compatibility rule and geometry decoder.
+Wave Function Collapse with independent sample loading, patch extraction, compatibility rules, solvers, and output adapters. Standard pixel overlap WFC and squish geometry share the same token-grid solvers.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    A[PNG sample] --> B[Extract patches]
-    C[Pre-extracted NPZ] --> D[PatternLibrary]
-    B --> D
+    A[PNG pixels or squish NPZ] --> B[Encode / extract patches]
+    B --> D[PatternLibrary]
+    C[Portable patches NPZ] --> D
     D --> E[Compatibility rule]
     E --> F[CompatibilityTable]
     F --> G[Solver]
@@ -17,26 +17,25 @@ flowchart LR
     H --> I[Reconstruct]
     D --> I
     I --> J[Decode]
-    D -->|encoding metadata| J
+    D -->|metadata| J
     J --> K[Render / export]
 ```
 
-The boundaries are explicit:
-
-1. **Source → patches.** `PatternLibrary` stores ordered `(K, Ny, Nx, C)` nonnegative integer patches, positive frequencies, overlap, and JSON-compatible metadata. It has no application mode. Patches can be extracted from an array/PNG or loaded from an NPZ. Overlap defaults to `(Ny-1, Nx-1)`.
-2. **Patches + rule → compatibility table.** `OverlapRule` matches all channels in the overlap. `RangeRule` matches motifs and interior dimension IDs while accounting for context boundaries. The same library can be passed to either rule; the choice is explicit.
-3. **Table + optional frequencies → token grid.** Every solver accepts `Solver(compatibility, frequencies=None)` and returns an `(H, W)` integer array. Each value indexes one patch. Solvers do not inspect patches, rule names, file formats, or dimension mappings. Omitted frequencies mean uniform weights.
-4. **Grid + patches → reconstructed numeric data → decoded output → visualization.** `reconstruct()` assembles the selected patches. `decode()` interprets channels and metadata. `render()` writes images; `save_batch()` writes application-specific numeric exports. Saved grids can run through these stages again without a solver.
+1. **Source → patches.** A `PatternLibrary` holds ordered `(K, Ny, Nx, C)` integer patches, frequencies, overlap and JSON metadata. Patches can be extracted from samples or loaded from a portable archive.
+2. **Patches + rule → table.** `OverlapRule` matches all channels exactly across overlaps. `RangeRule` matches motifs exactly and compares dimension IDs where both patches specify a nonzero value.
+3. **Table + frequencies → token grid.** Each solver receives `Solver(compatibility, frequencies=None)` and returns an `(H, W)` integer array of patch IDs. Omitted frequencies mean uniform weights. Solvers do not interpret inputs, patches, rule names or geometry.
+4. **Grid → reconstruction → decoding → visualization/export.** Output adapters assemble patches, interpret their channels, and save physical geometry or images. Saved grids can be rendered again without solving.
 
 | Module | Responsibility |
 | --- | --- |
-| `src/wfc/patterns.py` | Generic immutable patch library and array-window extraction |
-| `src/wfc/sources.py` | PNG reading, portable patch/grid archives, legacy input adapters |
+| `src/wfc/patterns.py` | Generic patch library, windows, spatial transforms and deduplication |
+| `src/wfc/sources.py` | PNG reading, sample dispatch, portable patches and grid archives |
+| `src/wfc/archives.py` | Shared NPZ loading and consistent container/array parse errors |
 | `src/wfc/compatibility.py` | Rule interface, exact overlap rule, sparse tables and cache validation |
-| `src/wfc/solvers.py` | Shared solver infrastructure, all four algorithms, registry and default |
-| `src/wfc/outputs.py` | Output adapter interface, overlap reconstruction, pixel decoding/rendering |
-| `src/wfc/applications/range_patterns.py` | Range rule, legacy range loading, reconstruction and physical geometry |
-| `src/wfc/pipeline.py` | Generation, retries, persistence, independent output stages |
+| `src/wfc/solvers.py` | All four solvers, their shared infrastructure, registry and default |
+| `src/wfc/outputs.py` | Output adapter interface and pixel reconstruction/decoding/rendering |
+| `src/wfc/applications/range_patterns.py` | Squish validation, encoding/extraction, range rule and physical output |
+| `src/wfc/pipeline.py` | Generation, retries, persistence and independent output stages |
 | `src/wfc/cli.py` | Compose sources, rules, solvers and output adapters |
 | `src/wfc/validation.py` | Shared integer, frequency and token-grid validation |
 
@@ -53,173 +52,193 @@ wfc render --help
 Without installing, replace `wfc` with `python scripts/run.py`, or use `PYTHONPATH=src python -m wfc`.
 
 ```bash
-# Standard pixel overlap WFC: 32×32 tokens, 3×3 patches, 34×34 output pixels.
+# Standard pixel overlap: 32×32 tokens, 3×3 patches, 34×34 output pixels.
 wfc generate \
-  --sample samples/Maze.png \
+  --sample samples/bitmaps/Maze.png \
   --patch-size 3 --periodic-input --augment-rot-reflect \
   --output-size 32 32 --seed 0 --max-attempts 20 --output-dir outputs
 
-# Range application: explicitly choose its compatibility rule.
-# A 16×16 grid of 3×3 patches reconstructs an 18×18 encoding.
+# Squish geometry: extract patches inline and explicitly select the range rule.
 wfc generate \
-  --patches input_samples/t5_128/encoded_patterns.npz \
-  --rule range --pattern-rank 3x3_complete \
+  --sample samples/squish_patterns/layout_002.npz \
+  --rule range --patch-size 3 \
   --output-size 16 16 --seed 0 --max-attempts 20 --output-dir outputs
 
-# Reuse extracted pixel patches in a later generation.
+# Reuse patches and their layout/metadata; no sample extraction occurs.
 wfc generate --patches outputs/GENERATE_RUN/patches.npz \
-  --rule overlap --output-size 16 16 --seed 1 --output-dir outputs
+  --rule range --output-size 8 8 --seed 1 --output-dir outputs
 
-# Generate only numeric artifacts; no decoding or visualization is required.
-wfc generate --patches input_samples/t5_128/encoded_patterns.npz \
+# Only generate numeric artifacts; skip all output stages.
+wfc generate --sample samples/squish_patterns/layout_002.npz \
   --rule range --grid-only --seed 0 --output-dir outputs
 
-# Render every saved grid in the batch without solving again.
+# Reconstruct and render every saved grid without running a solver.
 wfc render --grids outputs/GENERATE_RUN/grids.npz \
   --patches outputs/GENERATE_RUN/patches.npz --output-dir previews
 ```
 
-Replace `GENERATE_RUN` with the run directory printed by `generate`.
+Replace `GENERATE_RUN` with the directory printed by `generate`.
 
 | Option | Meaning / default |
 | --- | --- |
-| `--sample PNG` / `--patches NPZ` | Mutually exclusive patch sources; neither selects the rule |
-| `--rule overlap\|range` | `overlap` when building a table; otherwise use the loaded table's recorded rule |
-| `--compatibility NPZ` | Reuse a table with the same ordered patches and overlap; an explicit `--rule` must match |
-| `--decoder auto\|pixels\|range` | `auto` reads the library's encoding metadata, independently of its rule |
+| `--sample PNG\|NPZ` / `--patches NPZ` | Mutually exclusive sample extraction or pre-extracted patches |
+| `--rule overlap\|range` | `overlap` when building; otherwise the loaded table's recorded rule. Choose `range` for squish patches. |
+| `--compatibility NPZ` | Reuse a table with the same ordered patches/layout; explicit `--rule` must match |
+| `--decoder auto\|pixels\|range` | `auto` uses encoding metadata, independently of the selected rule |
 | `--grid-only` | Skip reconstruction, decoding, rendering and application exports |
-| `--overlap N` / `--overlap Oy Ox` | Explicit override, otherwise the saved overlap, otherwise patch size minus one |
-| `--patch-size`, `--periodic-input`, `--augment-rot-reflect` | Extraction options for `--sample` only |
-| `--pattern-rank` | Only for legacy multi-rank archives; default `3x3_complete` |
+| `--patch-size N` / `--patch-size Ny Nx` | Default `3`; squish patches require at least 3 on both axes |
+| `--overlap N` / `--overlap Oy Ox` | Override, otherwise saved overlap, otherwise patch size minus one |
+| `--periodic-input`, `--augment-rot-reflect` | Sample extraction options; also supported for squish samples |
 | `--solver` | `wfc_enhanced` |
-| `--output-size H W`, `--num-outputs` | `2 2` token cells, one output |
+| `--use-original-weight [True\|False]` | Default `False`: all tokens have uniform weight. `True` (or the flag alone) uses original extraction frequencies. |
+| `--output-size H W`, `--num-outputs` | Default `2 2` token cells, one output |
 
-`auto` recognizes PNG extraction, legacy PNG patch exports, legacy range archives, and encoding metadata in portable archives. Unknown encodings require an explicit decoder or `--grid-only`; neither the filename nor the rule determines the decoder. A selected decoder must support the library's channels and reconstruction layout. A valid token grid can still fail reconstruction or decoding if the chosen output adapter is incompatible.
+Extraction options require `--sample`. `--patches` accepts only the portable format produced by `save_patches` or a generation run. Both sources use the same rule/solver/output interfaces. The source does not automatically choose a compatibility rule. Unknown encoding metadata requires an explicit decoder or `--grid-only`.
 
-`--output-size` counts **patch tokens**, not pixels. For patches `(Ny, Nx)` with overlap `(Oy, Ox)`, reconstruction dimensions are:
+`--periodic-input` wraps sample boundaries during extraction; output boundaries are open. Augmentation uses eight transforms for square patches and four shape-preserving transforms for rectangular patches. PNG supports 8-bit grayscale, RGB and RGBA, normalizing bilevel/palette/grayscale-alpha input and preserving transparency.
+
+`--start-token ID` pins the top-left token. Explicit seeds increase by one per attempt; random seeds are recorded. The default budget is `1000 * num_outputs`; use `--max-attempts` to bound it. Only solver contradictions trigger another attempt.
+
+Generation defaults to **uniform weights** for every source and solver. Enable `--use-original-weight True` to use the original patch occurrence counts, including augmentation counts when extraction used augmentation. `--use-original-weight False` explicitly selects uniform weights; the flag alone is shorthand for `True`. Boolean values are case-insensitive. When reusing `--patches`, the flag selects the archive's stored frequencies. Original frequencies are always preserved in `patches.npz`, including runs generated with uniform weights.
+
+Generation prints the selected setting: `Weights: uniform` by default, or `Weights: from input` when original weights are enabled, even if those input counts happen to be equal. MRF additionally reports that weights apply to its first cell only. `Augmentation: enabled` or `disabled` describes the patch extraction settings, which are saved in patch metadata and retained when using `--patches`. If that metadata is absent, the status is `unknown`. Both settings are included in `generation_summary.txt`.
+
+```bash
+# Explicitly use the extracted patch distribution.
+wfc generate --sample samples/squish_patterns/layout_002.npz \
+  --rule range --use-original-weight True --output-dir outputs
+```
+
+## Squish samples and encoding
+
+A squish sample is a pickle-free NPZ with these required keys:
+
+| Key | Shape | Values |
+| --- | --- | --- |
+| `motif` | `(rows, cols)` | Nonempty 2D binary array: 0 or 1 |
+| `widths` | `(cols,)` | Finite, strictly positive floats, one width per column |
+| `heights` | `(rows,)` | Finite, strictly positive floats, one height per row |
+
+Missing keys, nonbinary motifs, non-vector dimensions, inconsistent lengths, or invalid dimensions raise an error before generation. Dimensions must remain finite and strictly positive after conversion to float64. Coordinates start at the **top-left**: rows advance downwards and columns to the right. Dimension values retain the input's physical units.
+
+For example:
+
+```python
+np.savez_compressed(
+    "sample.npz",
+    motif=np.array([[0, 1, 0], [1, 1, 0], [0, 0, 1]], dtype=np.uint8),
+    widths=np.array([10., 20., 10.]),
+    heights=np.array([5., 15., 5.]),
+)
+```
+
+Encoding produces a `(rows, cols, 3)` integer array with channels **`[motif, height_id, width_id]`**. It represents geometry; its values are not RGB colors. Sorted unique physical dimensions receive IDs starting at **1**, and repeated values share an ID. The `index_to_width` and `index_to_height` mappings are saved in patch metadata. Dimensions are compared exactly, without rounding or quantization.
+
+For each extracted patch:
+
+- Preserve the binary motif, including its boundary cells.
+- Set the width channel's first and last **columns** to `0`.
+- Set the height channel's first and last **rows** to `0`.
+- Deduplicate **after** masking and sum the occurrence counts as frequencies.
+
+`0` is a dimension wildcard, not a physical width/height. For square-patch augmentation, the dictionaries include dimensions from both axes so a quarter-turn can swap height and width channels correctly. Reflections reverse the relevant spatial order. Non-square patches use only 0°/180° rotations and their reflections.
+
+`RangeRule` requires maximum overlap `(Ny-1, Nx-1)`. Motif overlaps must match exactly. Dimension IDs must match wherever both patches specify them; wildcard dimensions impose no constraint. The rule only needs integer IDs, while decoding needs the physical mappings.
+
+Four CSR adjacency matrices are built using edge signatures. Opposite directions are transposes. Memory scales with compatible pairs; universally compatible libraries can still have quadratically many edges.
+
+## Reconstruction and physical output
+
+`--output-size H W` counts tokens. For pixel patches `(Ny, Nx)` with overlap `(Oy, Ox)`, the reconstructed image size is:
 
 ```text
 height = Ny + (H - 1) * (Ny - Oy)
 width  = Nx + (W - 1) * (Nx - Ox)
 ```
 
-Patch size and overlap accept one integer or two in vertical/horizontal order. `--periodic-input` wraps extraction at sample boundaries; output boundaries remain open. Augmentation uses eight transforms for square patches and four shape-preserving transforms for rectangular patches. PNG loading supports 8-bit grayscale, RGB, and RGBA, with normalization of bilevel, palette, and grayscale-alpha images and preservation of transparency.
+Range reconstruction assembles motifs and interior dimension IDs using stride 1. The complete encoding has shape `(H + Ny - 1, W + Nx - 1, 3)`, including one wildcard border on each side. That border has no defined physical dimensions. Decoding removes it and returns a `RangeGeometry` with shape **`(H + Ny - 3, W + Nx - 3)`**. With 3×3 patches, an H×W token grid therefore produces H×W physical cells.
 
-`--start-token ID` pins the top-left cell for every solver. Explicit seeds increase by one per attempt; random seeds are recorded. The default attempt budget is `1000 * num_outputs`; use `--max-attempts` to bound it. Only solver contradictions trigger another attempt.
+The decoder never invents a size for wildcard IDs. Decoded geometry uses the top-left origin throughout. `RangeGeometry.to_bbox_list()` returns `[x0, y0, x1, y1]` rectangles in that coordinate system. GDS conversion explicitly requests `origin="bottom-left"`.
+
+Physical outputs are written to `squish_patterns/pattern_seed*.npz` using **the same `motif`, `widths`, `heights` schema as input**. They can be passed to `--sample` again if large enough for the requested patches. All artifacts use numeric arrays or JSON metadata; none require pickle.
+
+```bash
+# Plot any input or generated squish sample.
+python scripts/plot_patterns.py samples/squish_patterns/layout_002.npz \
+  --output-dir previews
+
+# GDS/OAS export requires the separately installed Proteus package.
+python scripts/pattern_to_gds.py outputs/GENERATE_RUN/squish_patterns/pattern_seed0.npz \
+  --output geometry.oas
+```
 
 ## Four solvers
 
-All implementations and shared classes live in `src/wfc/solvers.py`. Its `DEFAULT_SOLVER = "wfc_enhanced"` is shared by the CLI and Python pipeline.
+All implementations live in `src/wfc/solvers.py`. `DEFAULT_SOLVER = "wfc_enhanced"` is shared by the CLI and Python pipeline.
 
 | Solver | Implementation | Characteristics |
 | --- | --- | --- |
-| `wfc` / `WFCSolver` | Weighted-entropy observation with AC-3 propagation; explicitly unions the allowed neighbors of candidate tokens. | Reference implementation with more work in Python loops. |
-| **`wfc_enhanced` / `WFCSolverEnhanced` (default)** | Same observation and propagation loop, with sparse matrix row unions and a fast path for a single candidate. | Reduces per-token iteration with moderate memory requirements. |
-| `wfc_enhanced2` / `WFCSolverEnhanced2` | AC-4 propagation with 32-bit support counters updated when candidates are removed. | Avoids repeated support calculations; uses additional counter memory. |
-| `mrf` / `MRFSolver` | Greedy row-major sampling constrained by upper and left neighbors; frequency-weighted first cell and uniform subsequent choices. | Simple sequential generation that can reach a dead end and require another attempt. |
+| `wfc` / `WFCSolver` | Weighted-entropy observation with AC-3 propagation and explicit candidate-neighbor unions | Reference implementation with more work in Python loops |
+| **`wfc_enhanced` / `WFCSolverEnhanced` (default)** | Same observation/propagation loop, using sparse matrix row unions and a single-candidate fast path | Moderate memory with reduced per-token iteration |
+| `wfc_enhanced2` / `WFCSolverEnhanced2` | AC-4 with 32-bit support counters, updated when candidates are removed | Avoids repeated support calculations at the cost of more counter memory |
+| `mrf` / `MRFSolver` | Greedy row-major sampling constrained by upper/left neighbors; weighted first cell, uniform subsequent choices | Simple sequential generation that can reach a dead end |
 
-WFC solvers establish initial consistency and select cells by weighted Shannon entropy. All four validate their completed grids against the table. Repeating a seed with the same solver, table, weights, and settings is deterministic within the same software environment. Different solvers need not produce the same grid or success rate.
+WFC solvers establish initial consistency and use weighted Shannon entropy to select cells. All four validate completed grids. Repeating a seed with the same solver, table, frequencies and settings is deterministic within the same software environment; different solvers need not produce the same grids or success rates.
 
-## Range application
+## Artifacts and recovery
 
-The existing multi-rank input archive remains supported:
+A generation creates `output-dir/generate_HxW_TIMESTAMP/` containing:
 
-```python
-{
-    "3x3_complete": {"patterns": integer_array},  # (K, Ny, Nx, 3)
-    "another_rank": {"patterns": integer_array, "freqs": positive_frequencies},
-    "index_to_height": {1: 20.0, ...},
-    "index_to_width": {1: 14.0, ...},
-}
-```
+- `patches.npz`: ordered patches, frequencies, overlap and encoding metadata.
+- `compatibility.npz`: sparse matrices, library fingerprint and rule identity.
+- `grids.npz`: successful `(B, H, W)` token grids, seeds and library fingerprint; present when at least one solve succeeds.
+- `generation_time_log.csv` and `generation_summary.txt`: attempted seeds, statuses, times, solver, rule and decoder.
+- `render_log.csv`: separate reconstruct/decode/render/export stages when output is enabled.
+- Pixels: `images/image_seed*.png`.
+- Geometry: `pattern_images/pattern_seed*.png` and `squish_patterns/pattern_seed*.npz`.
 
-Each rank is a scalar object containing a dictionary. This legacy format requires NumPy pickle loading and must come from a trusted source. Portable `patches.npz` files do not use pickle. Missing `freqs` means uniform weights; other legacy rank fields, such as `pattern_ids`, are not interpreted as frequencies.
+Successful grids are saved at the end of solving **before any output processing**. Partial successes survive attempt exhaustion or a later solver error. If decoding/rendering fails, fix the metadata or output issue and run `wfc render`; the solver is not retried. Rendering processes the full batch into `output-dir/render_TIMESTAMP/`. Each grid is reconstructed, decoded, rendered and exported before its arrays are released and the next grid is processed. Already exported outputs survive a later output failure. Interactive figures are retained until display; headless rendering does not accumulate reconstructed arrays.
 
-Channels are `[motif, height_id, width_id]`. Motifs are binary; height IDs are constant along rows and width IDs along columns. Patches must be at least 3×3. The top/bottom height IDs and left/right width IDs are zero context markers; interior dimension IDs are positive.
+Seeds must be unique within a grid batch because output filenames use the seed. Duplicate seeds are rejected before saving or rendering, and randomly selected generation seeds are resampled on collision. Empty, truncated, CRC-damaged and invalidly compressed NPZ archives are reported as input errors without a traceback.
 
-`RangeRule` requires maximum overlap `(Ny-1, Nx-1)` and checks:
+Library fingerprints bind ordered patch bytes, shape, dtype and overlap. Frequencies and decoder metadata are excluded so weights or physical mappings can be changed without altering token meaning. Grid loading and compatibility reuse reject mismatched libraries. Tables additionally record rule name/version/parameters. Unsupported archive schema versions are rejected. Mapping keys in JSON metadata are strings.
 
-1. Exact motif overlap.
-2. Exact overlap of the inner height/width channels after removing one context cell on each side.
-3. For an empty inner vertical overlap (`Ny=3`), matching widths between vertical neighbors. For an empty inner horizontal overlap (`Nx=3`), matching heights between horizontal neighbors.
-
-Compatibility is built from combined edge signatures into four CSR matrices. Opposite directions are transposes. Memory scales with compatible pairs; universally compatible libraries can still have a quadratic number of edges.
-
-Physical dimension mappings are **only required during decoding**. A range library without them can build a table and generate token grids. `RangeOutputAdapter.reconstruct()` stitches motifs and rebuilds the global dimension-ID fields. `decode()` resolves IDs using metadata and returns a `RangeGeometry` containing `motif`, `heights`, and `widths`. Referenced physical dimensions must be finite and positive.
-
-Range output NPZs retain the `patterns`, `seeds`, `index_to_width`, and `index_to_height` keys consumed by `scripts/plot_patterns.py` and `scripts/pattern_to_gds.py`. Encoded outputs include one context border, whose physical size defaults to 20 nm. `RangeGeometry.to_bbox_list()` removes context and uses a lower-left origin. GDS export requires the separately installed Proteus dependency.
-
-## Artifacts, recovery and cache identity
-
-`generate` creates `output-dir/generate_HxW_TIMESTAMP/` containing:
-
-- `patches.npz`: ordered patches, frequencies, overlap and encoding metadata for either application.
-- `compatibility.npz`: versioned sparse adjacency table and its rule identity.
-- `grids.npz`: successful `(B, H, W)` token grids, seeds and the patch-library fingerprint; present when at least one solve succeeded.
-- `generation_time_log.csv` and `generation_summary.txt`: attempts, statuses, durations, solver, rule and decoder.
-- When visualization is enabled: `render_log.csv`, with separate `reconstruct`, `decode`, `render`, and `export` stages.
-- Pixel output: `images/image_seed*.png`.
-- Range output: `pattern_images/pattern_seed*.png` and `wfc_outputs_*_patterns.npz`.
-
-Every successful grid is persisted at the end of the solve loop, **before output processing starts**. Partial successes also survive attempt exhaustion or a later solver error. Output-stage failures are reported without rerunning the solver; fix the decoder metadata or output issue and use `wfc render`. Rendering creates `output-dir/render_TIMESTAMP/` and processes the whole saved batch.
-
-Portable patches, grids and compatibility archives are pickle-free. Patch metadata is JSON; mapping keys are stored as strings. Legacy range visualization exports retain their original pickled dictionaries for downstream tools.
-
-A library fingerprint binds ordered patch bytes, shape, dtype and overlap. Frequencies and decoder metadata are excluded, allowing weight changes or dimension-mapping repairs without changing token meaning. Both grid loading and compatibility reuse reject a different library/order/layout. Compatibility caches additionally store rule name, version and parameters. Old compatibility caches must be rebuilt; their current schema version is **2**.
-
-Exit codes: **0** for a complete generation/render, **1** for exhausted generation attempts, **2** for argument/input/I/O or output-stage failures. Unexpected solver implementation errors propagate. `--show-plots` enables interactive viewing; the default CLI is headless and closes its figures.
+Exit status: **0** for complete generation/render, **1** for attempt exhaustion, **2** for argument/input/I/O or output-stage errors. Unexpected solver implementation errors propagate. The default CLI is headless; `--show-plots` enables interactive viewing, with figures closed afterwards.
 
 ## Python API
 
 ```python
-from pathlib import Path
 from wfc import (
-    OverlapRule, PixelOutputAdapter, WFCSolverEnhanced,
-    build_compatibility, extract_png,
+    RangeOutputAdapter, RangeRule, WFCSolverEnhanced,
+    build_compatibility, extract_sample,
 )
 
-library = extract_png("samples/Chess.png", patch_size=3)
-table = build_compatibility(library, OverlapRule())
-grid = WFCSolverEnhanced(table, library.frequencies).solve(16, 16, seed=0)
+library = extract_sample("samples/squish_patterns/layout_002.npz", patch_size=3)
+table = build_compatibility(library, RangeRule())
+grid = WFCSolverEnhanced(table).solve(4, 4, seed=0)  # Uniform weights.
 
-output = PixelOutputAdapter()
-reconstructed = output.reconstruct(library, grid)
-pixels = output.decode(reconstructed, library.metadata)
-output.render(pixels, seed=0, directory=Path("preview"))
+output = RangeOutputAdapter()
+encoded = output.reconstruct(library, grid)
+geometry = output.decode(encoded, library.metadata)
+output.render(geometry, seed=0, directory="preview")
+output.export(geometry, seed=0, directory="preview")
 ```
 
-For pre-extracted data, use `load_patches(path, pattern_rank=...)`. For raw array extraction, use `extract_patches(sample, patch_size=...)`. For range constraints and output, explicitly select `RangeRule()` and `RangeOutputAdapter()`.
+For PNGs, use `extract_sample` or `extract_png`, `OverlapRule`, and `PixelOutputAdapter`. `extract_patches` extracts generic integer-array windows. To inspect squish encoding separately:
 
 ```python
-from wfc import RangeOutputAdapter, RangeRule, build_compatibility, generate, load_patches
+from wfc import encode_squish, extract_squish, load_squish
 
-library = load_patches("input_samples/t5_128/encoded_patterns.npz")
-table = build_compatibility(library, RangeRule())
-result = generate(
-    library, table, "my-run", output=RangeOutputAdapter(),
-    output_size=(4, 4), seed=0, max_attempts=20,
-)
+sample = load_squish("samples/squish_patterns/layout_002.npz")
+encoded, metadata = encode_squish(sample)  # Positive IDs everywhere; no masking yet.
+library = extract_squish(sample, patch_size=(3, 4))  # Mask each patch, then count.
 ```
 
-Unlike CLI auto-decoding, Python `generate(..., output=None)` defaults to saving grids only. Use `save_patches` / `load_patches`, `save_grids` / `load_grids`, and `render_saved_grids(..., output=...)` to separate generation and visualization. `render_grids` accepts an in-memory grid batch. Its output adapter implements the `OutputAdapter` protocol in `wfc.outputs`.
+`save_patches` / `load_patches` handle portable libraries; `save_grids` / `load_grids` handle bound token grids. Python `generate(..., output=None)` saves grids only; pass an output adapter to visualize. `render_saved_grids(..., output=...)` renders an archive, while `render_grids` accepts an in-memory batch. Output adapters implement `export(decoded, seed, directory)` for one output at a time; the pipeline reuses the decoded value without decoding it a second time.
 
-To add an adjacency rule, implement the `CompatibilityRule` protocol in `wfc.compatibility`: `name`, integer `version`, JSON-compatible `parameters`, and `build(library)` returning four reciprocal boolean `(K, K)` matrices in `[UP, RIGHT, DOWN, LEFT]` order. Pass it to `build_compatibility(library, rule)`. No solver change is needed. Applications with different reconstruction or channel meanings provide their own output adapter. For constraints without patches, construct a bare `CompatibilityTable(matrices)` and pass it directly to a solver.
+Python `generate(..., use_original_weight=False)` also defaults to uniform weights. Set `use_original_weight=True` to use `library.frequencies`. For direct solver calls, explicitly pass `WFCSolverEnhanced(table, library.frequencies)` to enable the same input weighting.
 
-### Migration from 0.2
-
-| Previous API / CLI | Current API / CLI |
-| --- | --- |
-| `--input-mode png --input-file FILE` | `generate --sample FILE` |
-| `--input-mode patterns --input-file FILE` | `generate --patches FILE --rule range` |
-| `PatternLibrary.from_png(...)` | `extract_png(...)` |
-| `PatternLibrary.from_npz(...)` | `load_patches(...)` |
-| `PatternLibrary(..., mode=..., index_to_width=..., index_to_height=...)` | Generic `PatternLibrary(..., metadata={...})`; choose the rule/output separately |
-| `CompatibilityTable.build(library)` | `build_compatibility(library, rule)`; default `OverlapRule()` |
-| `Solver(library, compatibility)` | `Solver(compatibility, library.frequencies)` |
-| `PNGRenderer` / `RangePatternRenderer` in `wfc.renderer` | `PixelOutputAdapter` / `RangeOutputAdapter`, with separate reconstruction/decoding/rendering |
-| PNG-only `extracted_patterns.npz` export | Portable `patches.npz` for every source; old PNG exports remain readable |
-
-Dimension mappings now belong in `library.metadata`; they are no longer dedicated library fields. Solver algorithms and fixed-seed behavior are preserved by this refactor. Compatibility caches from 0.2 require rebuilding. Old `grids.npz` files lack a library binding and cannot be used by the new `render` command; regenerate them, or use the Python array API with a verified matching library. Existing legacy range input and visualization-output formats remain supported.
+Custom adjacency rules implement `CompatibilityRule` in `wfc.compatibility`: `name`, positive integer `version`, JSON-compatible `parameters`, and `build(library)` returning reciprocal boolean `(K, K)` matrices in `[UP, RIGHT, DOWN, LEFT]` order. Pass the rule to `build_compatibility`; no solver changes are needed. Custom output interpretations implement `OutputAdapter` in `wfc.outputs`. Constraints without patches can use a bare `CompatibilityTable(matrices)` directly with a solver.
 
 ## Tests and benchmarks
 
@@ -229,15 +248,6 @@ python -m pytest -q -m 'not integration'
 python scripts/benchmark_wfc.py --output /tmp/wfc-benchmark.json
 ```
 
-Integration tests use local `samples/` images and `input_samples/t5_128/encoded_patterns.npz`, skipping them when absent. Tests cover independent pairwise compatibility oracles, exhaustive small constraint graphs, start-token enforcement, contradictions, rectangular extraction, palette/alpha reconstruction, AC-4 counters above 32,767, portable source roundtrips, custom rules, solver independence, cache/grid mismatches, standalone rendering, and recovery after output failure.
+Integration tests use `samples/bitmaps/` and `samples/squish_patterns/layout_002.npz`, skipping those optional local assets when absent. Unit tests generate their own sample arrays. Coverage includes source validation, exact dimension encoding, wildcard normalization and frequency aggregation, geometric augmentation, top-left coordinates, compatibility oracles, all four solvers, portable roundtrips, grid/cache binding and output-failure recovery.
 
-The benchmark runs each solver/grid combination in a fresh process, tries seeds 0–19 until success, and records loading/building time, solve/reconstruction time, attempts, and peak RSS. It validates completed grids and decoded geometry. Exit status is nonzero if a case has no success or exceeds the default 1 GiB memory target.
-
-Historical measurements from 2026-12-10, before the source/rule/output separation, used the full 16,387-pattern default range rank. Sparse compatibility arrays occupied 40.1 MB. The 16×16 measurements were:
-
-| Solver | Load/build | Solve/reconstruct | Peak RSS | Successful seed |
-| --- | ---: | ---: | ---: | ---: |
-| `wfc_enhanced` | 0.12 s | 25.90 s | 163.6 MiB | 0 |
-| `wfc_enhanced2` | 0.13 s | 6.16 s | 222.4 MiB | 0 |
-
-These are observations from one local run, not runtime guarantees.
+The benchmark defaults to the squish sample, extracts 3×3 patches, and runs each enhanced solver/grid-size combination in a fresh process. It records extraction/build time, solving/reconstruction, attempted seeds and peak RSS. Exit status is nonzero if a case has no success or exceeds the 1 GiB memory target. Results depend on the sample, machine and seed sequence.

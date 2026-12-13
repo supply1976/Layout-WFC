@@ -11,16 +11,16 @@ import time
 SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC_DIR))
 
-from wfc import CompatibilityTable, ContradictionError, PatternLibrary, RangePatternRenderer
+from wfc import ContradictionError, RangeOutputAdapter, RangeRule, build_compatibility, extract_sample
 from wfc.solvers import SOLVERS
 
 
 def worker(args):
     start = time.perf_counter()
-    lib = PatternLibrary.from_npz(args.input_file, args.pattern_rank)
-    table = CompatibilityTable.build(lib)
+    lib = extract_sample(args.sample, patch_size=args.patch_size)
+    table = build_compatibility(lib, RangeRule())
     build_seconds = time.perf_counter() - start
-    solver = SOLVERS[args.worker](lib, table)
+    solver = SOLVERS[args.worker](table, lib.frequencies)
     size = args.sizes[0]
     successful_seed = None
     start = time.perf_counter()
@@ -30,14 +30,14 @@ def worker(args):
         except ContradictionError:
             continue
         table.validate_grid(grid)
-        renderer = RangePatternRenderer(lib.patterns, lib.index_to_width, lib.index_to_height)
-        renderer.pattern_decode(renderer.grid_to_encoded_pattern(grid))
+        output = RangeOutputAdapter()
+        output.decode(output.reconstruct(lib, grid), lib.metadata)
         successful_seed = seed
         break
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     peak_mib = rss / (1024**2 if sys.platform == "darwin" else 1024)
     return dict(
-        solver=args.worker, grid_size=[size, size], rank=args.pattern_rank,
+        solver=args.worker, grid_size=[size, size], patch_size=lib.patch_size,
         pattern_count=lib.K, compatibility_entries=sum(m.nnz for m in table.matrices),
         compatibility_bytes=sum(m.data.nbytes + m.indices.nbytes + m.indptr.nbytes for m in table.matrices),
         load_and_build_seconds=build_seconds, solve_and_reconstruct_seconds=time.perf_counter() - start,
@@ -48,23 +48,23 @@ def worker(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input-file", default="input_samples/t5_128/encoded_patterns.npz")
-    parser.add_argument("--pattern-rank", default="3x3_complete")
+    parser.add_argument("--sample", default="samples/squish_patterns/layout_002.npz")
+    parser.add_argument("--patch-size", type=int, default=3)
     parser.add_argument("--sizes", nargs="+", type=int, default=[2, 4, 8, 16])
     parser.add_argument("--solvers", nargs="+", choices=SOLVERS, default=["wfc_enhanced", "wfc_enhanced2"])
     parser.add_argument("--max-attempts", type=int, default=20)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--worker", choices=SOLVERS, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.max_attempts < 1 or any(size < 1 for size in args.sizes):
-        parser.error("sizes and max-attempts must be positive")
+    if args.max_attempts < 1 or args.patch_size < 3 or any(size < 1 for size in args.sizes):
+        parser.error("sizes and max-attempts must be positive, and patch-size must be at least 3")
     if args.worker:
         print(json.dumps(worker(args)))
         return 0
     results = []
     for name in args.solvers:
         for size in args.sizes:
-            command = [sys.executable, str(Path(__file__).resolve()), "--worker", name, "--input-file", args.input_file, "--pattern-rank", args.pattern_rank, "--sizes", str(size), "--max-attempts", str(args.max_attempts)]
+            command = [sys.executable, str(Path(__file__).resolve()), "--worker", name, "--sample", args.sample, "--patch-size", str(args.patch_size), "--sizes", str(size), "--max-attempts", str(args.max_attempts)]
             process = subprocess.run(command, capture_output=True, text=True, check=True)
             result = json.loads(process.stdout)
             results.append(result)

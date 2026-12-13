@@ -1,60 +1,43 @@
+"""Export squish NPZ geometry to GDS/OAS using the optional Proteus package."""
+
+import argparse
 from pathlib import Path
-import os, sys
+import sys
 
-SRC_DIR = Path(__file__).parent.parent / "src"
-if SRC_DIR not in sys.path:
-    sys.path.append(str(SRC_DIR))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_pdf import PdfPages
-from wfc.renderer import RangePatternRenderer
+from wfc import load_squish
 
-try:
-    from proteus import layer
-    from proteus import mlo
-except ImportError:
-    print("Proteus library not found. GDS export functionality will be unavailable.")
 
 def main():
-    input_file = sys.argv[1]
-    savedir = os.path.dirname(input_file)
-    data = np.load(input_file, allow_pickle=True)
-    print(list(data))
-    patterns = data['patterns']
-    seeds = data['seeds']
-    index_to_width = data['index_to_width'][()]
-    index_to_height = data['index_to_height'][()]
-    
-    renderer = RangePatternRenderer(patterns, index_to_width, index_to_height, context_size=20)
-    L = 8000.0 * np.arange(100)
-    Y, X = np.meshgrid(L, L, indexing='ij')
-    origins = list(zip(map(float, X.flatten()), map(float, Y.flatten())))
-    outputs = []
-    covers = []
-    for i in range(len(patterns)):
-        #if i > 10: break
-        if i==0 or (i+1)%100==0:
-            print("process: {}/{}".format(i+1, len(patterns)))
-        bboxes = renderer.pattern_to_bbox_list(patterns[i])
-        _recs = []
-        for bbox in bboxes:
-            llx, lly, urx, ury = bbox
-            _rec = mlo.createRectangle([llx, lly], [urx, ury])
-            _recs.append(_rec)
-        _output_polygons = layer.sum(_recs)
-        _output_polygons = mlo.move(_output_polygons, offset=list(origins[i]))
-        _layer_bbox = mlo.layerBoundingBox(_output_polygons)
-        outputs.append(_output_polygons)
-        covers.append(_layer_bbox)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("inputs", type=Path, nargs="+")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        from proteus import layer, mlo
+    except ImportError:
+        parser.error("GDS/OAS export requires the Proteus package")
 
-    final_output = layer.sum(outputs)
-    cover_layer = layer.sum(covers)
+    outputs, covers = [], []
+    offset = 0.0
+    for path in args.inputs:
+        sample = load_squish(path)
+        # Squish input uses top-left coordinates; GDS explicitly uses bottom-left.
+        rectangles = [
+            mlo.createRectangle([x0, y0], [x1, y1])
+            for x0, y0, x1, y1 in sample.to_bbox_list(origin="bottom-left")
+        ]
+        if rectangles:
+            polygons = mlo.move(layer.sum(rectangles), offset=[offset, 0.0])
+            outputs.append(polygons)
+            covers.append(mlo.layerBoundingBox(polygons))
+        offset += float(sample.widths.sum()) + 100.0
+    if not outputs:
+        parser.error("input motifs contain no filled cells")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    layer.writeGds({(0, 0): layer.sum(outputs), (300, 0): layer.sum(covers)}, str(args.output))
 
-    layer.writeGds(
-        {(0,0): final_output, (300,0): cover_layer},
-        os.path.join(savedir, f"final_outputs_merged.oas")
-        )
-        
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

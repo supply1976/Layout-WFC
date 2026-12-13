@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from wfc import CompatibilityTable, PatternLibrary
+from wfc import CompatibilityTable, PatternLibrary, RangeRule, build_compatibility
 from conftest import range_library
 
 
@@ -13,13 +13,13 @@ def reference_match(a, b, direction, oy, ox):
     return np.array_equal(a[:, :ox], b[:, b.shape[1] - ox:])
 
 
-def assert_reference(lib):
-    table = CompatibilityTable.build(lib)
+def assert_reference(lib, rule=None):
+    table = build_compatibility(lib, rule)
     oy, ox = lib.overlap
     for i, a in enumerate(lib.patterns):
         for j, b in enumerate(lib.patterns):
             for d in range(4):
-                if lib.mode == "png":
+                if rule is None:
                     expected = reference_match(a, b, d, oy, ox)
                 else:
                     expected = reference_match(a[..., 0], b[..., 0], d, oy, ox)
@@ -44,13 +44,13 @@ def test_png_compatibility_reference(shape, overlap):
 
 @pytest.mark.parametrize("shape", [(3, 3), (3, 4), (4, 3), (4, 4), (5, 5)])
 def test_range_compatibility_reference(shape):
-    table = assert_reference(range_library(*shape))
+    table = assert_reference(range_library(*shape), RangeRule())
     assert all(t.nnz > 0 for t in table.matrices)
 
 
 def test_roundtrip_and_mismatch(tmp_path, independent_library):
     path = tmp_path / "compatibility.npz"
-    table = CompatibilityTable.build(independent_library)
+    table = build_compatibility(independent_library)
     table.save(path)
     with np.load(path, allow_pickle=False) as data:
         assert all(data[k].dtype != object for k in data.files)
@@ -59,14 +59,11 @@ def test_roundtrip_and_mismatch(tmp_path, independent_library):
     changed = PatternLibrary(independent_library.patterns[::-1])
     with pytest.raises(ValueError, match="does not match"):
         CompatibilityTable.load(path, changed)
-    np.savez(path, allow=np.array([[set()]], dtype=object))
-    with pytest.raises(ValueError, match="legacy"):
-        CompatibilityTable.load(path, independent_library)
 
 
 def test_invalid_csr_rejected(tmp_path, independent_library):
     path = tmp_path / "bad.npz"
-    table = CompatibilityTable.build(independent_library)
+    table = build_compatibility(independent_library)
     table.save(path)
     with np.load(path) as data:
         payload = dict(data)
@@ -74,4 +71,49 @@ def test_invalid_csr_rejected(tmp_path, independent_library):
     payload["indices_0"][0] = independent_library.K
     np.savez(path, **payload)
     with pytest.raises(ValueError, match="CSR"):
+        CompatibilityTable.load(path, independent_library)
+
+
+def test_same_patches_support_independent_rules_and_metadata():
+    from dataclasses import replace
+
+    library = range_library()
+    standard = build_compatibility(library)
+    special = build_compatibility(library, RangeRule())
+    assert standard.rule_name == "overlap"
+    assert special.rule_name == "range"
+    assert any((a != b).nnz for a, b in zip(standard.matrices, special.matrices))
+    without_metadata = replace(library, metadata={})
+    repeated = build_compatibility(without_metadata, RangeRule())
+    special.validate_library(without_metadata)
+    assert all((a != b).nnz == 0 for a, b in zip(special.matrices, repeated.matrices))
+
+
+@pytest.mark.parametrize("changed", ["name", "version", "parameters"])
+def test_cache_binds_rule_identity(tmp_path, independent_library, changed):
+    from types import SimpleNamespace
+    from wfc import OverlapRule
+
+    path = tmp_path / "compatibility.npz"
+    table = build_compatibility(independent_library)
+    table.save(path)
+    expected = dict(name="overlap", version=1, parameters={})
+    expected[changed] = {"name": "other", "version": 2, "parameters": {"tolerance": 1}}[changed]
+    with pytest.raises(ValueError, match="rule does not match"):
+        CompatibilityTable.load(path, independent_library, SimpleNamespace(**expected))
+    assert CompatibilityTable.load(path, independent_library, OverlapRule()).rule == table.rule
+
+
+def test_unsupported_cache_schema_rejected(tmp_path, independent_library):
+    import json
+
+    path = tmp_path / "compatibility.npz"
+    build_compatibility(independent_library).save(path)
+    with np.load(path) as archive:
+        payload = dict(archive)
+    metadata = json.loads(payload["metadata"].item())
+    metadata["version"] = 999
+    payload["metadata"] = json.dumps(metadata)
+    np.savez(path, **payload)
+    with pytest.raises(ValueError, match="version; rebuild"):
         CompatibilityTable.load(path, independent_library)

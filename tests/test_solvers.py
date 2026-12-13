@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-from wfc import CompatibilityTable, ContradictionError, PatternLibrary, WFCSolver, WFCSolverEnhanced, WFCSolverEnhanced2, MRFSolver
+from wfc import build_compatibility, CompatibilityTable, ContradictionError, PatternLibrary, WFCSolver, WFCSolverEnhanced, WFCSolverEnhanced2, MRFSolver
 
 SOLVERS = [WFCSolver, WFCSolverEnhanced, WFCSolverEnhanced2, MRFSolver]
 
@@ -12,8 +12,8 @@ SOLVERS = [WFCSolver, WFCSolverEnhanced, WFCSolverEnhanced2, MRFSolver]
 @pytest.mark.parametrize("cls", SOLVERS)
 def test_seed_start_token_and_repeated_calls(cls, independent_library):
     lib = independent_library
-    table = CompatibilityTable.build(lib)
-    solver = cls(lib, table)
+    table = build_compatibility(lib)
+    solver = cls(table, lib.frequencies)
     a = solver.solve(3, 4, seed=4, start_token=2)
     b = solver.solve(3, 4, seed=4, start_token=2)
     np.testing.assert_array_equal(a, b)
@@ -25,7 +25,7 @@ def test_seed_start_token_and_repeated_calls(cls, independent_library):
 @pytest.mark.parametrize("cls", SOLVERS)
 def test_incompatible_singleton_is_not_success(cls, incompatible_library):
     lib = incompatible_library
-    solver = cls(lib, CompatibilityTable.build(lib))
+    solver = cls(build_compatibility(lib), lib.frequencies)
     assert solver.solve(1, 1).item() == 0  # open boundaries impose no neighbors
     for shape in [(1, 2), (2, 1), (2, 2)]:
         with pytest.raises(ContradictionError):
@@ -38,7 +38,7 @@ def test_request_validation(cls, kwargs, independent_library):
     lib = independent_library
     args = {"H": 2, "W": 2, **kwargs}
     with pytest.raises(ValueError):
-        cls(lib, CompatibilityTable.build(lib)).solve(**args)
+        cls(build_compatibility(lib), lib.frequencies).solve(**args)
 
 
 def test_ac4_counts_do_not_overflow():
@@ -49,7 +49,7 @@ def test_ac4_counts_do_not_overflow():
     cols = np.r_[np.arange(k), np.zeros(k - 1, dtype=int)]
     matrix = sparse.csr_matrix((np.ones(len(rows), dtype=bool), (rows, cols)), shape=(k, k))
     table = CompatibilityTable((matrix,) * 4, lib.fingerprint)
-    solver = WFCSolverEnhanced2(lib, table)
+    solver = WFCSolverEnhanced2(table, lib.frequencies)
     wave = np.ones((1, 2, k), dtype=bool)
     support = solver._initialize(wave)
     assert support.dtype == np.int32
@@ -64,7 +64,7 @@ def test_unsupported_start_token_raises(cls):
     matrix = sparse.csr_matrix([[True, False], [False, False]])
     table = CompatibilityTable((matrix,) * 4, lib.fingerprint)
     with pytest.raises(ContradictionError):
-        cls(lib, table).solve(1, 2, start_token=1)
+        cls(table, lib.frequencies).solve(1, 2, start_token=1)
 
 
 def test_sparse_propagators_against_exhaustive_small_graphs():
@@ -83,7 +83,7 @@ def test_sparse_propagators_against_exhaustive_small_graphs():
             outcomes = []
             for cls in SOLVERS:
                 try:
-                    grid = cls(lib, table).solve(2, 2, seed=seed)
+                    grid = cls(table, lib.frequencies).solve(2, 2, seed=seed)
                 except ContradictionError:
                     outcomes.append(None)
                 else:
@@ -93,3 +93,26 @@ def test_sparse_propagators_against_exhaustive_small_graphs():
             # Both propagation implementations reach the same fixed point and
             # weighted observations; MRF intentionally has a different strategy.
             assert outcomes[0] == outcomes[1] == outcomes[2]
+
+
+@pytest.mark.parametrize("cls", SOLVERS)
+def test_solver_works_with_bare_custom_table_and_uniform_weights(cls, tmp_path):
+    from wfc import CompatibilityTable
+    from scipy import sparse
+
+    # A custom alternating-token constraint has no source, patches, or decoder.
+    adjacency = sparse.csr_matrix([[False, True], [True, False]])
+    table = CompatibilityTable((adjacency,) * 4, rule_name="alternating")
+    path = tmp_path / "bare-table.npz"
+    table.save(path)
+    solver = cls(CompatibilityTable.load(path))
+    assert solver.frequencies.tolist() == [1, 1]
+    grid = solver.solve(4, 5, seed=2, start_token=0)
+    np.testing.assert_array_equal(grid, np.indices((4, 5)).sum(axis=0) % 2)
+
+
+@pytest.mark.parametrize("frequencies", [[1], [0, 1, 2], [np.nan, 1, 2]])
+def test_solver_validates_weights_without_a_library(frequencies, independent_library):
+    table = build_compatibility(independent_library)
+    with pytest.raises(ValueError, match="frequencies"):
+        WFCSolverEnhanced(table, frequencies)
