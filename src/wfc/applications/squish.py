@@ -1,14 +1,13 @@
-"""Squish geometry, wildcard patch extraction, range adjacency, and output."""
+"""Squish geometry, wildcard patch extraction, wildcard adjacency, and output."""
 
 from dataclasses import dataclass
-from pathlib import Path
+import json
 from typing import Mapping
 
 import numpy as np
 
-from ..archives import open_npz
 from ..compatibility import UP, DOWN, LEFT, RIGHT, edge, matrices_from_signatures
-from ..outputs import stitch_overlaps
+from ..outputs import DecodedImage, PNGOutputAdapter, stitch_overlaps
 from ..patterns import collect_patterns, patch_variants, patch_windows, with_source_grid
 from ..validation import pair, validate_grid
 
@@ -19,9 +18,9 @@ def validate_encoded_patterns(patterns):
         p.ndim != 4 or p.shape[-1] != 3 or min(p.shape[:3]) == 0
         or min(p.shape[1:3]) < 3 or p.dtype.kind not in "iu" or np.any(p < 0)
     ):
-        raise ValueError("range patterns require nonnegative integer (K, Ny>=3, Nx>=3, 3) values")
+        raise ValueError("squish patterns require nonnegative integer (K, Ny>=3, Nx>=3, 3) values")
     if not np.all((p[..., 0] == 0) | (p[..., 0] == 1)):
-        raise ValueError("range motifs must be binary")
+        raise ValueError("squish motifs must be binary")
     if (
         not np.all(p[..., 1] == p[:, :, :1, 1])
         or not np.all(p[..., 2] == p[:, :1, :, 2])
@@ -34,19 +33,19 @@ def validate_encoded_patterns(patterns):
         raise ValueError("dimension IDs must be positive inside, with zero wildcard boundaries")
 
 
-def validate_range_library(library):
+def validate_squish_library(library):
     validate_encoded_patterns(library.patterns)
     if library.overlap != tuple(n - 1 for n in library.patch_size):
-        raise ValueError("range patterns require maximum overlap (Ny-1, Nx-1)")
+        raise ValueError("squish patterns require maximum overlap (Ny-1, Nx-1)")
 
 
-class RangeRule:
-    name = "range"
+class SquishWildcardRule:
+    name = "squish-wildcard"
     version = 1
     parameters = {}
 
     def build(self, library):
-        validate_range_library(library)
+        validate_squish_library(library)
         overlap = tuple(o - 2 for o in library.overlap)
 
         def signature(pattern, direction):
@@ -64,7 +63,7 @@ class RangeRule:
 
 
 @dataclass(frozen=True, eq=False)
-class RangeGeometry:
+class SquishGeometry:
     """A binary motif on a non-uniform grid, with its origin at the top-left."""
 
     motif: np.ndarray
@@ -86,12 +85,16 @@ class RangeGeometry:
             if values.ndim != 1 or values.shape != (length,):
                 axis = "rows" if name == "heights" else "columns"
                 raise ValueError(f"{name} must be a 1D vector matching motif {axis} ({length})")
-            if values.dtype.kind != "f":
-                raise ValueError(f"{name} must contain finite positive floats")
+            if values.dtype.kind not in "iuf":
+                raise ValueError(f"{name} must contain finite numeric dimensions")
+            original = values
             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 values = values.astype(np.float64, copy=True)
-            if not np.isfinite(values).all() or np.any(values <= 0):
-                raise ValueError(f"{name} must contain finite positive floats representable as float64")
+            if (not np.isfinite(values).all() or np.any(values < 0)
+                    or np.any((original != 0) & (values == 0))):
+                raise ValueError(f"{name} must be finite and nonnegative, representable as float64")
+            if np.any(values[1:-1] == 0):
+                raise ValueError(f"{name}: only outer dimensions may be 0; interior dimensions must be positive")
             values.setflags(write=False)
             object.__setattr__(self, name, values)
 
@@ -106,16 +109,45 @@ class RangeGeometry:
         return [
             [float(xs[x]), float(ys[y]), float(xs[x + 1]), float(ys[y + 1])]
             for y, x in zip(*np.where(motif == 1))
+            if self.widths[x] > 0 and heights[y] > 0
         ]
 
 
 def load_squish(path):
-    """Load motif/widths/heights from a pickle-free NPZ, without reorienting rows."""
-    with open_npz(path) as data:
-        missing = {"motif", "widths", "heights"}.difference(data.files)
-        if missing:
-            raise ValueError(f"squish sample is missing required keys: {', '.join(sorted(missing))}")
-        return RangeGeometry(data["motif"], data["heights"], data["widths"])
+    """Load binary PNG and the squish-geometry v1 iTXt metadata."""
+    from ..sources import read_png
+
+    pixels, text = read_png(path)
+    if pixels.shape[-1] != 1:
+        raise ValueError("squish-wildcard requires a binary grayscale PNG")
+    pixels = pixels[..., 0]
+    if not (np.all((pixels == 0) | (pixels == 255))
+            or np.all((pixels == 0) | (pixels == 1))):
+        raise ValueError("squish-wildcard requires binary pixels")
+    if "wfc_geometry" not in text:
+        raise ValueError("squish-wildcard requires wfc_geometry metadata")
+    try:
+        metadata = json.loads(text["wfc_geometry"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid wfc_geometry JSON") from exc
+    if not isinstance(metadata, dict) or metadata.get("schema") != "squish-geometry":
+        raise ValueError("expected squish-geometry schema")
+    if type(metadata.get("version")) is not int or metadata["version"] != 1:
+        raise ValueError("unsupported squish-geometry version; expected 1")
+    if metadata.get("unit") != "nm" or metadata.get("origin") != "top-left":
+        raise ValueError("squish-geometry requires unit nm and origin top-left")
+    for key in ("widths", "heights"):
+        values = metadata.get(key)
+        if not isinstance(values, list) or not all(type(v) in (int, float) for v in values):
+            raise ValueError(f"{key} must be an array of finite numeric dimensions")
+    try:
+        return SquishGeometry(pixels != 0, metadata["heights"], metadata["widths"])
+    except (TypeError, OverflowError) as exc:
+        raise ValueError("invalid squish dimensions") from exc
+
+
+def extract_squish_png(path, **options):
+    return extract_squish(load_squish(path), **options)
 
 
 def encode_squish(sample, *, shared_dimensions=False):
@@ -128,14 +160,16 @@ def encode_squish(sample, *, shared_dimensions=False):
         height_values = width_values = np.unique(np.r_[sample.heights, sample.widths])
     else:
         height_values, width_values = np.unique(sample.heights), np.unique(sample.widths)
-    height_ids = np.searchsorted(height_values, sample.heights) + 1
-    width_ids = np.searchsorted(width_values, sample.widths) + 1
+    height_values = height_values[height_values > 0]
+    width_values = width_values[width_values > 0]
+    height_ids = np.where(sample.heights == 0, 0, np.searchsorted(height_values, sample.heights) + 1)
+    width_ids = np.where(sample.widths == 0, 0, np.searchsorted(width_values, sample.widths) + 1)
     encoded = np.empty((*sample.motif.shape, 3), dtype=np.int64)
     encoded[..., 0] = sample.motif
     encoded[..., 1] = height_ids[:, None]
     encoded[..., 2] = width_ids[None, :]
     metadata = dict(
-        encoding="range", origin="top-left",
+        encoding="squish-geometry", origin="top-left", unit="nm",
         index_to_height={i + 1: float(v) for i, v in enumerate(height_values)},
         index_to_width={i + 1: float(v) for i, v in enumerate(width_values)},
     )
@@ -145,10 +179,14 @@ def encode_squish(sample, *, shared_dimensions=False):
 def extract_squish(
     sample, patch_size=3, overlap=None, periodic_input=False, augment_rot_reflect=False,
 ):
-    """Extract range patches, masking wildcard dimensions before deduplication."""
+    """Extract squish patches, masking wildcard dimensions before deduplication."""
     shape = pair(patch_size, "patch_size")
     if min(shape) < 3:
         raise ValueError("squish patch size must be at least 3 on each axis")
+    if periodic_input and (np.any(sample.widths == 0) or np.any(sample.heights == 0)):
+        raise ValueError("periodic input cannot wrap dynamic outer dimensions into patch interiors")
+    if overlap is not None and pair(overlap, "overlap") != tuple(n - 1 for n in shape):
+        raise ValueError("squish-wildcard requires maximum overlap (Ny-1, Nx-1)")
     encoded, metadata = encode_squish(
         sample, shared_dimensions=augment_rot_reflect and shape[0] == shape[1],
     )
@@ -175,16 +213,16 @@ def extract_squish(
 def reconstruct_squish_input(library):
     """Restore source geometry, including dimensions masked at its outer edges."""
     source = library.metadata["source"]
-    adapter = RangeOutputAdapter()
+    adapter = SquishOutputAdapter()
     encoded = adapter.reconstruct(library, library.source_grid)
-    interior = adapter.decode(encoded, library.metadata)
+    decoded = decode_squish(encoded, library.metadata)
     dimensions = []
     for name, values, length in zip(
-        ("heights", "widths"), (interior.heights, interior.widths), source["shape"],
+        ("heights", "widths"), (decoded.heights[1:-1], decoded.widths[1:-1]), source["shape"],
     ):
         boundary = np.asarray(source.get(f"boundary_{name}"), dtype=float)
-        if boundary.shape != (2,) or not np.isfinite(boundary).all() or np.any(boundary <= 0):
-            raise ValueError(f"source reconstruction requires finite positive boundary_{name}")
+        if boundary.shape != (2,) or not np.isfinite(boundary).all() or np.any(boundary < 0):
+            raise ValueError(f"source reconstruction requires finite nonnegative boundary_{name}")
         # For periodic input, the decoded interior includes the wrapped tail.
         # The first source cell is still masked; retain its recorded dimension.
         restored = np.r_[boundary[0], values, boundary[1]][:length]
@@ -192,14 +230,14 @@ def reconstruct_squish_input(library):
             raise ValueError(f"source boundary_{name} conflicts with reconstructed dimensions")
         dimensions.append(restored)
     h, w = source["shape"]
-    return RangeGeometry(encoded[:h, :w, 0], *dimensions)
+    return SquishGeometry(encoded[:h, :w, 0], *dimensions)
 
 
-class RangeOutputAdapter:
-    name = "range"
+class SquishOutputAdapter(PNGOutputAdapter):
+    name = "squish-geometry"
 
     def reconstruct(self, library, grid):
-        validate_range_library(library)
+        validate_squish_library(library)
         patterns = library.patterns
         grid = validate_grid(grid, library.K)
         ny, nx = library.patch_size
@@ -218,71 +256,35 @@ class RangeOutputAdapter:
                     output[y + 1:y + ny - 1, x + 1:x + nx - 1, 1:],
                     patterns[token, 1:-1, 1:-1, 1:],
                 ):
-                    raise ValueError("cannot reconstruct conflicting range dimensions")
+                    raise ValueError("cannot reconstruct conflicting squish dimensions")
         return output
 
-    def _mapping(self, metadata, name):
+    def decode(self, reconstructed, metadata):
+        geometry = decode_squish(reconstructed, metadata)
+        return DecodedImage(geometry.motif.astype(bool), {"wfc_geometry": {
+            "schema": "squish-geometry", "version": 1, "unit": "nm", "origin": "top-left",
+            "widths": geometry.widths.tolist(), "heights": geometry.heights.tolist(),
+        }})
+
+
+def decode_squish(reconstructed, metadata):
+    """Decode all cells, retaining the dynamic outer dimensions as zeros."""
+    pattern = np.asarray(reconstructed)
+    validate_encoded_patterns(pattern[None])
+    dimensions = []
+    for ids, name in (
+        (pattern[1:-1, 0, 1], "index_to_height"),
+        (pattern[0, 1:-1, 2], "index_to_width"),
+    ):
         values = metadata.get(name)
         if not isinstance(values, Mapping):
-            raise ValueError(f"range decoding requires {name} metadata")
+            raise ValueError(f"squish decoding requires {name} metadata")
         try:
             mapping = {int(key): float(value) for key, value in values.items()}
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid {name} dimension mapping") from exc
-        return mapping
-
-    def decode(self, reconstructed, metadata):
-        pattern = np.asarray(reconstructed)
-        validate_encoded_patterns(pattern[None])
-        dimensions = []
-        for ids, name in (
-            (pattern[1:-1, 0, 1], "index_to_height"),
-            (pattern[0, 1:-1, 2], "index_to_width"),
-        ):
-            mapping = self._mapping(metadata, name)
-            try:
-                values = np.array([mapping[int(i)] for i in ids], dtype=float)
-            except KeyError as exc:
-                raise ValueError(f"{name} is missing dimension ID {exc.args[0]}") from exc
-            if not np.isfinite(values).all() or np.any(values <= 0):
-                raise ValueError("decoded dimensions must be finite and positive")
-            dimensions.append(values)
-        # Wildcard boundaries have no physical size and are excluded from geometry.
-        return RangeGeometry(pattern[1:-1, 1:-1, 0], *dimensions)
-
-    def render(self, decoded, seed, directory, show_plots=False):
-        import matplotlib.pyplot as plt
-
-        motif, heights, widths = decoded.motif, decoded.heights, decoded.widths
-        ys, xs = np.r_[0, np.cumsum(heights)], np.r_[0, np.cumsum(widths)]
-        display = motif.astype(float).copy()
-        fig, axes = plt.subplots(1, 2, figsize=(8, 6))
-        try:
-            axes[0].pcolormesh(xs, ys, display, cmap="gray", vmin=0, vmax=1)
-            axes[0].set(xlabel="width", ylabel="height", title=f"Geometry, seed={seed}")
-            axes[1].pcolormesh(display, cmap="gray", vmin=0, vmax=1, edgecolors="blue", linewidth=0.5)
-            axes[1].axis("off")
-            axes[1].set_title(f"Motif: {motif.shape[0]} rows × {motif.shape[1]} columns")
-            for ax in axes:
-                ax.set_aspect("equal")
-                ax.invert_yaxis()
-            fig.tight_layout()
-            directory = Path(directory) / "pattern_images"
-            directory.mkdir(parents=True, exist_ok=True)
-            fig.savefig(directory / f"pattern_seed{seed}.png", dpi=150)
-        except Exception:
-            plt.close(fig)
-            raise
-        if show_plots:
-            return fig
-        plt.close(fig)
-        return None
-
-    def export(self, decoded, seed, directory):
-        """Save one decoded output in the NPZ format accepted by --sample."""
-        directory = Path(directory) / "squish_patterns"
-        directory.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            directory / f"pattern_seed{int(seed)}.npz",
-            motif=decoded.motif, widths=decoded.widths, heights=decoded.heights,
-        )
+            sizes = np.array([mapping[int(i)] for i in ids], dtype=float)
+        except (TypeError, ValueError, OverflowError, KeyError) as exc:
+            raise ValueError(f"invalid or missing {name} dimension mapping") from exc
+        if not np.isfinite(sizes).all() or np.any(sizes <= 0):
+            raise ValueError("decoded interior dimensions must be finite and positive")
+        dimensions.append(np.pad(sizes, 1))
+    return SquishGeometry(pattern[..., 0], *dimensions)

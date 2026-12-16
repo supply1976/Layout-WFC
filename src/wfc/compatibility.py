@@ -2,20 +2,17 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-import json
 from typing import Mapping, Protocol
 
 import numpy as np
 from scipy import sparse
 
-from .archives import open_npz
 from .patterns import freeze_metadata, metadata_dict
 from .validation import positive_int, validate_grid
 
 UP, RIGHT, DOWN, LEFT = range(4)
 DIRECTIONS = ((-1, 0), (0, 1), (1, 0), (0, -1))
 OPPOSITE = (DOWN, LEFT, UP, RIGHT)
-SCHEMA_VERSION = 2
 
 
 def edge(array, direction, overlap):
@@ -74,10 +71,6 @@ class OverlapRule:
         )
 
 
-def rule_identity(rule):
-    return dict(name=rule.name, version=rule.version, parameters=metadata_dict(rule.parameters))
-
-
 def build_compatibility(library, rule=None):
     rule = OverlapRule() if rule is None else rule
     return CompatibilityTable(
@@ -91,7 +84,7 @@ class CompatibilityTable:
     """T[d][i, j] means token j may be in direction d from token i.
 
     A bare table can be passed directly to any solver. A library fingerprint is
-    required only when binding it to patches for reconstruction or persistence.
+    required only when binding it to patches for reconstruction or output.
     """
 
     matrices: tuple
@@ -160,53 +153,3 @@ class CompatibilityTable:
                 self.matrices[direction][source.ravel(), target.ravel()]
             )):
                 raise ValueError("grid contains incompatible adjacent patterns")
-
-    def save(self, path):
-        metadata = dict(
-            version=SCHEMA_VERSION, fingerprint=self.fingerprint, K=self.K,
-            rule=self.rule,
-        )
-        payload = {"metadata": np.array(json.dumps(metadata, allow_nan=False))}
-        for d, matrix in enumerate(self.matrices):
-            payload[f"indices_{d}"] = matrix.indices
-            payload[f"indptr_{d}"] = matrix.indptr
-        np.savez_compressed(path, **payload)
-
-    @classmethod
-    def load(cls, path, library=None, rule=None):
-        try:
-            with open_npz(path) as data:
-                metadata = json.loads(str(data["metadata"].item()))
-                if metadata["version"] != SCHEMA_VERSION:
-                    raise ValueError("unsupported compatibility version; rebuild the table")
-                k = positive_int(metadata["K"], "cached token count")
-                if rule is not None and metadata["rule"] != rule_identity(rule):
-                    raise ValueError("cached compatibility rule does not match; rebuild it")
-                if library is not None and (
-                    metadata["fingerprint"] != library.fingerprint or k != library.K
-                ):
-                    raise ValueError("compatibility does not match the ordered patches/layout; rebuild it")
-                matrices = []
-                for d in range(4):
-                    indices, indptr = data[f"indices_{d}"], data[f"indptr_{d}"]
-                    if (
-                        indices.ndim != 1 or indptr.shape != (k + 1,)
-                        or indices.dtype.kind not in "iu" or indptr.dtype.kind not in "iu"
-                    ):
-                        raise ValueError("invalid CSR arrays")
-                    if (
-                        indptr[0] != 0 or indptr[-1] != len(indices)
-                        or np.any(indptr[1:] < indptr[:-1])
-                        or np.any(indices < 0) or np.any(indices >= k)
-                    ):
-                        raise ValueError("invalid CSR indices or offsets")
-                    matrices.append(sparse.csr_matrix(
-                        (np.ones(len(indices), dtype=bool), indices, indptr), shape=(k, k),
-                    ))
-                spec = metadata["rule"]
-                return cls(
-                    tuple(matrices), metadata["fingerprint"],
-                    spec["name"], spec["version"], spec["parameters"],
-                )
-        except (KeyError, TypeError, AttributeError, json.JSONDecodeError) as exc:
-            raise ValueError("invalid compatibility archive; rebuild the table") from exc

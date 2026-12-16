@@ -6,11 +6,11 @@ import numpy as np
 
 from ..filters import CandidateAssessment
 from ..validation import pair, positive_int
-from .range_patterns import RangeOutputAdapter, validate_range_library
+from .squish import SquishOutputAdapter, validate_squish_library
 
 
 @dataclass(frozen=True)
-class RangeDiversityFilter:
+class SquishDiversityFilter:
     """Minimum distinct motif rows/columns and optional exact motif uniqueness.
 
     These are acceptance criteria, not new sampling weights or relaxed rules.
@@ -36,7 +36,7 @@ class RangeDiversityFilter:
         )
 
     def prepare(self, library, output_size):
-        validate_range_library(library)
+        validate_squish_library(library)
         h, w = pair(output_size, "output_size")
         h, w = positive_int(h, "H"), positive_int(w, "W")
         ny, nx = library.patch_size
@@ -49,12 +49,12 @@ class RangeDiversityFilter:
             # bit_length avoids constructing huge integers for large outputs.
             if count > length or (count - 1).bit_length() > other:
                 raise ValueError(f"{name}={count} is impossible for a {rows}x{cols} binary motif")
-        adapter = RangeOutputAdapter()
+        adapter = SquishOutputAdapter()
         seen = set()
 
         def assess(grid):
             # Reconstruction also checks agreement of all interior dimension
-            # IDs. Crop exactly the wildcard border removed by range decoding.
+            # IDs. Crop exactly the wildcard border excluded from diversity counts.
             encoded = adapter.reconstruct(library, grid)
             motif = encoded[1:-1, 1:-1, 0].astype(np.uint8)
             distinct_rows = np.unique(motif, axis=0).shape[0]
