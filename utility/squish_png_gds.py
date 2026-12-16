@@ -5,11 +5,11 @@ Install into your Python environment:
     python -m pip install numpy Pillow klayout
 
 Examples (from the repository root):
-    python scripts/squish_png_gds.py png2gds \
+    python utility/squish_png_gds.py png2gds \
         samples/squish_patterns/layout_002.png --output layout_002.gds
-    python scripts/squish_png_gds.py gds2png \
+    python utility/squish_png_gds.py gds2png \
         layout_002.gds --output layout_002_roundtrip.png
-    python scripts/squish_png_gds.py print-info \
+    python utility/squish_png_gds.py print-info \
         samples/squish_patterns/layout_002.png
 
 Use --layer 0/0 and --cell TOP to select a layer/datatype and cell explicitly.
@@ -20,8 +20,10 @@ PNG pixels: black = empty (0), white = solid (1), origin at the top-left.
 The wfc_geometry iTXt JSON uses schema squish-geometry, version 1, unit nm,
 origin top-left, widths (one per column), and heights (one per row).
 Zero dimensions mean dynamic/unspecified, not a physical zero-sized cell.
-They are permitted only at the outermost rows/columns, which must be empty.
-png2gds omits these boundaries; positive-sized empty margins retain their size.
+They are permitted only at the outermost rows/columns, which may contain motif context.
+png2gds preserves the full motif and assigns 50 nm to each zero outer dimension
+for GDS export. Positive dimensions are used exactly, including empty margins.
+The source PNG and its metadata remain unchanged. 1-bit PNG transparency is ignored.
 gds2png crops to the geometry bounding box, normalizes its lower-left to (0,0),
 and adds one empty pixel on every side with zero dimension metadata.
 Holes and internal gaps remain intact. Absolute placement, hierarchy, labels,
@@ -49,6 +51,7 @@ from PIL import Image, PngImagePlugin
 SCHEMA = "squish-geometry"
 METADATA_KEY = "wfc_geometry"
 GDS_MAX_COORD = 2**31 - 1
+DYNAMIC_HALO_NM = Fraction(50)
 
 
 def decimal_text(value):
@@ -79,7 +82,7 @@ def _dimensions(metadata, name, length):
 
 
 def read_png(source):
-    """Read exact decimal dimensions and remove only unspecified empty boundaries."""
+    """Read the full motif and exact dimensions, retaining dynamic zeros as stored."""
     with Image.open(source) as image:
         if image.format != "PNG" or image.mode not in ("1", "L"):
             raise ValueError("input must be a 1-bit or binary 8-bit grayscale PNG")
@@ -100,21 +103,11 @@ def read_png(source):
 
     heights = _dimensions(metadata, "heights", motif.shape[0])
     widths = _dimensions(metadata, "widths", motif.shape[1])
-    for index, value in enumerate(heights):
-        if value == 0 and motif[index, :].any():
-            raise ValueError("dynamic height requires an entirely empty motif row")
-    for index, value in enumerate(widths):
-        if value == 0 and motif[:, index].any():
-            raise ValueError("dynamic width requires an entirely empty motif column")
     borders = dict(top=heights[0] == 0, bottom=heights[-1] == 0,
                    left=widths[0] == 0, right=widths[-1] == 0)
-    rows = slice(int(borders["top"]), len(heights) - int(borders["bottom"]))
-    cols = slice(int(borders["left"]), len(widths) - int(borders["right"]))
-    original_shape = motif.shape
-    motif, widths, heights = motif[rows, cols], widths[cols], heights[rows]
-    if motif.size == 0 or not motif.any():
-        raise ValueError("PNG contains no solid geometry after removing dynamic boundaries")
-    return motif, widths, heights, original_shape, borders
+    if not motif.any():
+        raise ValueError("PNG contains no solid geometry")
+    return motif, widths, heights, motif.shape, borders
 
 
 def integer_grid(widths, heights):
@@ -169,6 +162,10 @@ def _dbu_text(dbu_nm):
 
 def png2gds(source, output, *, layer=(0, 0), cell_name="TOP", overwrite=False):
     motif, widths, heights, original_shape, borders = read_png(source)
+    # Validation permits zero only at the outermost cells. Resolve those sizes
+    # for export without cropping motif context or rewriting source metadata.
+    widths = [DYNAMIC_HALO_NM if value == 0 else value for value in widths]
+    heights = [DYNAMIC_HALO_NM if value == 0 else value for value in heights]
     xs, ys, dbu_nm = integer_grid(widths, heights)
     layout = db.Layout()
     layout.dbu = float(dbu_nm / 1000)
@@ -185,7 +182,8 @@ def png2gds(source, output, *, layer=(0, 0), cell_name="TOP", overwrite=False):
         "DBU": _dbu_text(dbu_nm),
         "PNG size": f"{original_shape[1]} x {original_shape[0]} pixels (width x height)",
         "Effective grid": f"{motif.shape[1]} x {motif.shape[0]} cells",
-        "Dynamic boundaries omitted": ", ".join(side for side, present in borders.items() if present) or "none",
+        f"Dynamic boundaries assigned {decimal_text(DYNAMIC_HALO_NM)} nm":
+            ", ".join(side for side, present in borders.items() if present) or "none",
         "Dimension totals": _extent(widths, heights),
         "Solid cells": int(motif.sum()), "Merged polygons": region.size(),
         "Geometry bbox (xmin, ymin, xmax, ymax)": _bbox_text(region.bbox(), dbu_nm),

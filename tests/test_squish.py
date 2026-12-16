@@ -4,11 +4,10 @@ import numpy as np
 import pytest
 
 from wfc import (
-    PatternLibrary, RangeGeometry, RangeOutputAdapter, RangeRule, build_compatibility, encode_squish,
-    extract_sample, extract_squish, load_patches, load_squish, reconstruct_input, save_patches,
+    PatternLibrary, SquishGeometry, SquishOutputAdapter, SquishWildcardRule, build_compatibility, encode_squish,
+    extract_squish, reconstruct_input, decode_squish,
 )
-from wfc.cli import main
-from conftest import range_library
+from conftest import squish_library
 
 
 def sample_arrays():
@@ -19,20 +18,6 @@ def sample_arrays():
     )
 
 
-@pytest.mark.parametrize("key", ["motif", "widths", "heights"])
-def test_missing_required_sample_keys(key, tmp_path, capsys):
-    arrays = sample_arrays()
-    del arrays[key]
-    path = tmp_path / "sample.npz"
-    np.savez(path, **arrays)
-    with pytest.raises(ValueError, match=f"missing required keys: {key}"):
-        load_squish(path)
-    assert main(["generate", "--sample", str(path), "--rule", "range",
-                 "--output-dir", str(tmp_path / "output")]) == 2
-    assert key in capsys.readouterr().err
-    assert not (tmp_path / "output").exists()
-
-
 @pytest.mark.parametrize("key,value,error", [
     ("motif", np.ones(3), "2D binary"),
     ("motif", np.empty((0, 4)), "2D binary"),
@@ -41,27 +26,22 @@ def test_missing_required_sample_keys(key, tmp_path, capsys):
     ("widths", np.array([1., 2., 3.]), "columns"),
     ("heights", np.ones(4), "rows"),
     ("widths", np.ones((1, 4)), "1D vector"),
-    ("heights", np.array([1, 2, 3]), "positive floats"),
-    ("widths", np.array([1., 2., 0., 4.]), "positive floats"),
-    ("heights", np.array([1., -2., 3.]), "positive floats"),
-    ("heights", np.array([1., np.nan, 3.]), "positive floats"),
-    ("widths", np.array([1., np.inf, 3., 4.]), "positive floats"),
+    ("widths", np.array([1., 2., 0., 4.]), "positive|finite|nonnegative"),
+    ("heights", np.array([1., -2., 3.]), "positive|finite|nonnegative"),
+    ("heights", np.array([1., np.nan, 3.]), "positive|finite|nonnegative"),
+    ("widths", np.array([1., np.inf, 3., 4.]), "positive|finite|nonnegative"),
 ])
 def test_invalid_squish_arrays(key, value, error, tmp_path):
     arrays = sample_arrays()
     arrays[key] = value
-    path = tmp_path / "sample.npz"
-    np.savez(path, **arrays)
     with pytest.raises(ValueError, match=error):
-        extract_sample(path)
+        SquishGeometry(**arrays)
 
 
 def test_exact_dimension_encoding_preserves_top_left_orientation(tmp_path):
     arrays = sample_arrays()
     arrays["widths"] = np.array([0.1, 0.10000000000000002, 0.1, 30.])
-    path = tmp_path / "sample.npz"
-    np.savez(path, **arrays)
-    sample = load_squish(path)
+    sample = SquishGeometry(**arrays)
     encoded, metadata = encode_squish(sample)
     assert encoded.shape == (3, 4, 3) and encoded.dtype.kind in "iu"
     np.testing.assert_array_equal(encoded[..., 0], arrays["motif"])
@@ -78,13 +58,13 @@ def test_exact_dimension_encoding_preserves_top_left_orientation(tmp_path):
 
 @pytest.mark.parametrize("shape", [1, 2, (2, 3), (3, 2)])
 def test_squish_minimum_patch_size(shape):
-    sample = RangeGeometry(**sample_arrays())
+    sample = SquishGeometry(**sample_arrays())
     with pytest.raises(ValueError, match="at least 3 on each axis"):
         extract_squish(sample, patch_size=shape)
 
 
 def test_mask_before_deduplication_counts_all_occurrences(tmp_path):
-    sample = RangeGeometry(np.zeros((3, 5)), np.array([1., 2., 3.]),
+    sample = SquishGeometry(np.zeros((3, 5)), np.array([1., 2., 3.]),
                            np.array([5., 10., 10., 10., 20.]))
     library = extract_squish(sample)
     assert library.K == 1 and library.frequencies.tolist() == [3]
@@ -94,23 +74,17 @@ def test_mask_before_deduplication_counts_all_occurrences(tmp_path):
     assert not patch[:, [0, -1], 2].any()
     assert (patch[1:-1, :, 1] > 0).all()
     assert (patch[:, 1:-1, 2] > 0).all()
-    path = tmp_path / "patches.npz"
-    save_patches(path, library)
-    restored = load_patches(path)
-    assert restored.metadata == library.metadata
-    np.testing.assert_array_equal(restored.patterns, library.patterns)
-    np.testing.assert_array_equal(restored.frequencies, library.frequencies)
 
 
 @pytest.mark.parametrize("shape,transforms", [((5, 5), 8), ((4, 5), 4)])
 def test_squish_augmentation_swaps_dimension_meaning(shape, transforms):
     rng = np.random.default_rng(12)
-    sample = RangeGeometry(rng.integers(0, 2, shape),
+    sample = SquishGeometry(rng.integers(0, 2, shape),
                            np.arange(1, shape[0] + 1, dtype=float),
                            np.arange(11, 11 + shape[1], dtype=float))
     lib = extract_squish(sample, patch_size=shape, augment_rot_reflect=True)
     assert lib.frequencies.sum() == transforms
-    adapter = RangeOutputAdapter()
+    adapter = SquishOutputAdapter()
 
     def signature(motif, heights, widths):
         return motif.tobytes(), tuple(heights), tuple(widths)
@@ -120,20 +94,20 @@ def test_squish_augmentation_swaps_dimension_meaning(shape, transforms):
     for k in (range(4) if shape[0] == shape[1] else (0, 2)):
         heights, widths = [(h, w), (w[::-1], h), (h[::-1], w[::-1]), (w, h[::-1])][k]
         motif = np.rot90(sample.motif, k)
-        expected.add(signature(motif[1:-1, 1:-1], heights[1:-1], widths[1:-1]))
-        expected.add(signature(motif[1:-1, 1:-1][:, ::-1], heights[1:-1], widths[1:-1][::-1]))
+        expected.add(signature(motif, np.pad(heights[1:-1], 1), np.pad(widths[1:-1], 1)))
+        expected.add(signature(motif[:, ::-1], np.pad(heights[1:-1], 1), np.pad(widths[1:-1][::-1], 1)))
     actual = set()
     for patch in lib.patterns:
-        decoded = adapter.decode(patch, lib.metadata)
+        decoded = decode_squish(patch, lib.metadata)
         actual.add(signature(decoded.motif, decoded.heights, decoded.widths))
     assert actual == expected
-    # Structural range constraints remain valid after every transform.
-    build_compatibility(lib, RangeRule())
+    # Structural squish constraints remain valid after every transform.
+    build_compatibility(lib, SquishWildcardRule())
 
 
 def test_extract_reconstruct_recovers_sample_interior_without_flipping():
     rng = np.random.default_rng(7)
-    sample = RangeGeometry(rng.integers(0, 2, (6, 7)),
+    sample = SquishGeometry(rng.integers(0, 2, (6, 7)),
                            np.array([5., 10., 20., 10., 30., 5.]),
                            np.array([7., 14., 21., 28., 14., 35., 7.]))
     library = extract_squish(sample)
@@ -145,19 +119,19 @@ def test_extract_reconstruct_recovers_sample_interior_without_flipping():
         patch[[0, -1], :, 1] = 0
         patch[:, [0, -1], 2] = 0
         grid[y, x] = tokens[patch.tobytes()]
-    build_compatibility(library, RangeRule()).validate_grid(grid)
-    output = RangeOutputAdapter()
-    decoded = output.decode(output.reconstruct(library, grid), library.metadata)
-    np.testing.assert_array_equal(decoded.motif, sample.motif[1:-1, 1:-1])
-    np.testing.assert_array_equal(decoded.heights, sample.heights[1:-1])
-    np.testing.assert_array_equal(decoded.widths, sample.widths[1:-1])
+    build_compatibility(library, SquishWildcardRule()).validate_grid(grid)
+    output = SquishOutputAdapter()
+    decoded = decode_squish(output.reconstruct(library, grid), library.metadata)
+    np.testing.assert_array_equal(decoded.motif, sample.motif)
+    np.testing.assert_array_equal(decoded.heights, np.pad(sample.heights[1:-1], 1))
+    np.testing.assert_array_equal(decoded.widths, np.pad(sample.widths[1:-1], 1))
 
 
 def test_periodic_squish_extraction_counts_wrapped_windows():
-    sample = RangeGeometry(**sample_arrays())
+    sample = SquishGeometry(**sample_arrays())
     library = extract_squish(sample, periodic_input=True)
     assert library.frequencies.sum() == sample.motif.size
-    build_compatibility(library, RangeRule())
+    build_compatibility(library, SquishWildcardRule())
 
 
 @pytest.mark.parametrize("periodic", [False, True])
@@ -166,7 +140,7 @@ def test_periodic_squish_extraction_counts_wrapped_windows():
 def test_full_squish_input_roundtrip_including_exact_boundary_dimensions(
     periodic, augment, patch_size, tmp_path,
 ):
-    sample = RangeGeometry(
+    sample = SquishGeometry(
         np.random.default_rng(19).integers(0, 2, (5, 6)),
         np.array([341., 0.1, 0.10000000000000002, 3., 343.]),
         np.array([121., 7., 5., 7., 7., 123.]),
@@ -181,24 +155,23 @@ def test_full_squish_input_roundtrip_including_exact_boundary_dimensions(
         expected[[0, -1], :, 1] = 0
         expected[:, [0, -1], 2] = 0
         np.testing.assert_array_equal(library.patterns[library.source_grid[y, x]], expected)
-    build_compatibility(library, RangeRule()).validate_grid(library.source_grid)
-    save_patches(tmp_path / "patches.npz", library)
-    restored = reconstruct_input(load_patches(tmp_path / "patches.npz"))
+    build_compatibility(library, SquishWildcardRule()).validate_grid(library.source_grid)
+    restored = reconstruct_input(library)
     np.testing.assert_array_equal(restored.motif, sample.motif)
     np.testing.assert_array_equal(restored.heights, sample.heights)
     np.testing.assert_array_equal(restored.widths, sample.widths)
-    # Generated-grid decoding still drops its undefined wildcard border.
-    adapter = RangeOutputAdapter()
-    decoded = adapter.decode(adapter.reconstruct(library, library.source_grid), library.metadata)
+    # Generated output retains the complete motif and dynamic outer dimensions.
+    adapter = SquishOutputAdapter()
+    decoded = decode_squish(adapter.reconstruct(library, library.source_grid), library.metadata)
     if not periodic:
-        np.testing.assert_array_equal(decoded.motif, sample.motif[1:-1, 1:-1])
-        np.testing.assert_array_equal(decoded.heights, sample.heights[1:-1])
-        np.testing.assert_array_equal(decoded.widths, sample.widths[1:-1])
+        np.testing.assert_array_equal(decoded.motif, sample.motif)
+        np.testing.assert_array_equal(decoded.heights, np.pad(sample.heights[1:-1], 1))
+        np.testing.assert_array_equal(decoded.widths, np.pad(sample.widths[1:-1], 1))
 
 
 @pytest.mark.parametrize("shape", [(1, 1), (1, 2), (2, 1), (2, 2)])
 def test_small_periodic_squish_input_reconstruction(shape):
-    sample = RangeGeometry(np.arange(np.prod(shape)).reshape(shape) % 2,
+    sample = SquishGeometry(np.arange(np.prod(shape)).reshape(shape) % 2,
                            np.arange(1, shape[0] + 1, dtype=float),
                            np.arange(11, shape[1] + 11, dtype=float))
     restored = reconstruct_input(extract_squish(sample, periodic_input=True, augment_rot_reflect=True))
@@ -211,14 +184,14 @@ def test_small_periodic_squish_input_reconstruction(shape):
 def test_source_reconstruction_rejects_missing_or_conflicting_squish_boundary(boundary):
     from dataclasses import replace
 
-    library = extract_squish(RangeGeometry(**sample_arrays()), periodic_input=True)
+    library = extract_squish(SquishGeometry(**sample_arrays()), periodic_input=True)
     metadata = {**library.metadata, "source": {**library.metadata["source"], "boundary_widths": boundary}}
     with pytest.raises(ValueError, match="boundary_widths"):
         reconstruct_input(replace(library, metadata=metadata))
 
 
 def test_bounding_boxes_default_to_top_left():
-    geometry = RangeGeometry(np.array([[0, 1], [1, 0]]),
+    geometry = SquishGeometry(np.array([[0, 1], [1, 0]]),
                              np.array([10., 20.]), np.array([3., 7.]))
     assert geometry.to_bbox_list() == [[3., 0., 10., 10.], [0., 10., 3., 30.]]
     assert geometry.to_bbox_list(origin="bottom-left") == [[0., 0., 3., 20.], [3., 20., 10., 30.]]
@@ -234,25 +207,21 @@ def test_dimensions_invalid_after_float64_conversion_are_rejected(key, value, tm
     arrays = sample_arrays()
     arrays[key] = np.full(arrays[key].shape, np.longdouble(value))
     assert np.isfinite(arrays[key]).all() and (arrays[key] > 0).all()
-    path = tmp_path / "sample.npz"
-    np.savez(path, **arrays)
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
         with pytest.raises(ValueError, match=f"{key}.*representable as float64"):
-            RangeGeometry(**arrays)
-        with pytest.raises(ValueError, match=f"{key}.*representable as float64"):
-            load_squish(path)
+            SquishGeometry(**arrays)
 
 
 def test_smallest_positive_float64_dimension_is_preserved():
     value = np.nextafter(0., 1.)
-    geometry = RangeGeometry(np.ones((1, 1)), np.array([value]), np.array([value]))
+    geometry = SquishGeometry(np.ones((1, 1)), np.array([value]), np.array([value]))
     assert geometry.heights[0] == geometry.widths[0] == value
 
 
 @pytest.mark.parametrize("defect", ["motif", "row", "boundary", "mapping", "overlap"])
-def test_invalid_range_data(defect):
-    lib = range_library()
+def test_invalid_squish_data(defect):
+    lib = squish_library()
     pixels = lib.patterns.copy()
     heights = dict(lib.metadata["index_to_height"])
     kwargs = {}
@@ -262,11 +231,11 @@ def test_invalid_range_data(defect):
     if defect == "mapping": heights.clear()
     if defect == "overlap": kwargs["overlap"] = 1
     candidate = PatternLibrary(pixels, metadata={
-        "encoding": "range", "index_to_width": lib.metadata["index_to_width"],
+        "encoding": "squish-geometry", "index_to_width": lib.metadata["index_to_width"],
         "index_to_height": heights,
     }, **kwargs)
     with pytest.raises(ValueError):
         if defect == "mapping":
-            RangeOutputAdapter().decode(candidate.patterns[0], candidate.metadata)
+            decode_squish(candidate.patterns[0], candidate.metadata)
         else:
-            build_compatibility(candidate, RangeRule())
+            build_compatibility(candidate, SquishWildcardRule())

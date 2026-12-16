@@ -36,7 +36,7 @@ Each run writes `outputs/generate_PATCH_HxW/DATE_ID/images/image_seedSEED.png`, 
 | Any supported PNG; omitted rule or `overlap` | Pixel channels only; geometry metadata is ignored, including malformed JSON | PNG without geometry metadata |
 | Binary PNG with `squish-geometry` v1 metadata; `squish-wildcard` | Motif and exact dimension IDs | 1-bit motif PNG with generated widths/heights |
 
-PNG input supports 8-bit grayscale, RGB and RGBA; bilevel, palette and grayscale-alpha images are normalized. Alpha is preserved. Binary grayscale outputs containing only black/white pixels are saved as 1-bit PNGs.
+PNG input supports 8-bit grayscale, RGB and RGBA; bilevel, palette and grayscale-alpha images are normalized. Alpha is preserved except for 1-bit PNGs, whose transparency information is ignored in both modes. Binary grayscale outputs containing only black/white pixels are saved as 1-bit PNGs without transparency.
 
 ## Architecture
 
@@ -84,6 +84,8 @@ Encoding produces `[motif, height_id, width_id]` integer channels. Sorted unique
 For each patch, the first/last rows of the height channel and first/last columns of the width channel are masked to 0. The binary motif remains intact. Deduplication and frequency counting happen after masking. `squish-wildcard` requires patches at least 3×3 and maximum overlap `(Ny-1, Nx-1)`. Motif overlaps must match exactly; dimension IDs must agree wherever both patches specify them. The existing sparse signature algorithm relies on positive interior IDs.
 
 Reconstruction validates all specified dimensions and retains the **complete motif**, including its outer context. Decoding writes 0 for each outer dimension and positive physical dimensions inside. Output metadata is rebuilt from the generated result, not copied from the source vectors. Generated PNGs can be used as new samples, subject to patch-size requirements.
+
+`utility/squish_png_gds.py png2gds` converts the full motif, including its outer rows/columns. Each zero outer dimension uses a **50 nm halo size** in the GDS; positive dimensions are used exactly. Empty motif cells remain empty but still occupy their assigned space. This substitution applies only during GDS export: the source PNG and its metadata remain unchanged. Zero interior dimensions remain invalid.
 
 `--periodic-input` wraps input windows only; output boundaries remain open. Squish samples with any zero outer dimensions cannot be wrapped, because those unspecified dimensions would enter patch interiors. Such combinations are rejected explicitly. All-positive Squish samples still support periodic extraction. Rotation/reflection augmentation supports zero-bordered samples.
 

@@ -21,6 +21,7 @@ def read_png(path):
             has_alpha = "A" in image.mode or "transparency" in image.info
             image = image.convert("RGBA" if has_alpha else "RGB")
         elif image.mode == "1":
+            # Bilevel inputs encode motif occupancy; ignore any transparency key.
             image = image.convert("L")
         elif "transparency" in image.info:
             image = image.convert("RGBA")

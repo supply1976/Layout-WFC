@@ -1,12 +1,13 @@
-"""Plot squish NPZ samples or generated outputs, with a top-left origin."""
+"""Preview Squish PNGs: known physical geometry and the complete binary motif."""
 
 import argparse
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import numpy as np
 
-from wfc import RangeOutputAdapter, load_squish
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from wfc import load_squish
 
 
 def main():
@@ -21,12 +22,28 @@ def main():
     import matplotlib.pyplot as plt
 
     figures = []
+    args.output_dir.mkdir(parents=True, exist_ok=True)
     try:
         for i, path in enumerate(args.inputs):
             sample = load_squish(path)
-            figure = RangeOutputAdapter().render(sample, i, args.output_dir, args.show_plots)
-            if figure is not None:
-                figures.append(figure)
+            known_y, known_x = sample.heights > 0, sample.widths > 0
+            fig, axes = plt.subplots(1, 2, figsize=(8, 5))
+            figures.append(fig)
+            if known_y.any() and known_x.any():
+                xs = np.r_[0, np.cumsum(sample.widths[known_x])]
+                ys = np.r_[0, np.cumsum(sample.heights[known_y])]
+                axes[0].pcolormesh(xs, ys, sample.motif[np.ix_(known_y, known_x)], cmap="gray", vmin=0, vmax=1)
+                axes[0].invert_yaxis()
+            axes[0].set(xlabel="width (nm)", ylabel="height (nm)", title="Known geometry")
+            axes[1].imshow(sample.motif, cmap="gray", vmin=0, vmax=1)
+            axes[1].set_title("Full motif, including dynamic border")
+            for ax in axes:
+                ax.set_aspect("equal")
+            fig.tight_layout()
+            fig.savefig(args.output_dir / f"preview_{i}_{path.stem}.png", dpi=150)
+            if not args.show_plots:
+                plt.close(fig)
+                figures.pop()
         if args.show_plots:
             plt.show()
     finally:

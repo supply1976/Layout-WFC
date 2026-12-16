@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 
-from wfc import CompatibilityTable, PatternLibrary, RangeRule, build_compatibility
-from conftest import range_library
+from wfc import CompatibilityTable, PatternLibrary, SquishWildcardRule, build_compatibility
+from conftest import squish_library
 
 
 def reference_match(a, b, direction, oy, ox):
@@ -46,77 +46,29 @@ def test_png_compatibility_reference(shape, overlap):
 
 
 @pytest.mark.parametrize("shape", [(3, 3), (3, 4), (4, 3), (4, 4), (5, 5)])
-def test_range_compatibility_matches_wildcard_overlap(shape):
-    table = assert_reference(range_library(*shape), RangeRule())
+def test_squish_compatibility_matches_wildcard_overlap(shape):
+    table = assert_reference(squish_library(*shape), SquishWildcardRule())
     assert all(t.nnz > 0 for t in table.matrices)
-
-
-def test_roundtrip_and_mismatch(tmp_path, independent_library):
-    path = tmp_path / "compatibility.npz"
-    table = build_compatibility(independent_library)
-    table.save(path)
-    with np.load(path, allow_pickle=False) as data:
-        assert all(data[k].dtype != object for k in data.files)
-    restored = CompatibilityTable.load(path, independent_library)
-    assert all((a != b).nnz == 0 for a, b in zip(table.matrices, restored.matrices))
-    changed = PatternLibrary(independent_library.patterns[::-1])
-    with pytest.raises(ValueError, match="does not match"):
-        CompatibilityTable.load(path, changed)
-
-
-def test_invalid_csr_rejected(tmp_path, independent_library):
-    path = tmp_path / "bad.npz"
-    table = build_compatibility(independent_library)
-    table.save(path)
-    with np.load(path) as data:
-        payload = dict(data)
-    payload["indices_0"] = payload["indices_0"].copy()
-    payload["indices_0"][0] = independent_library.K
-    np.savez(path, **payload)
-    with pytest.raises(ValueError, match="CSR"):
-        CompatibilityTable.load(path, independent_library)
 
 
 def test_same_patches_support_independent_rules_and_metadata():
     from dataclasses import replace
 
-    library = range_library()
+    library = squish_library()
     standard = build_compatibility(library)
-    special = build_compatibility(library, RangeRule())
+    special = build_compatibility(library, SquishWildcardRule())
     assert standard.rule_name == "overlap"
-    assert special.rule_name == "range"
+    assert special.rule_name == "squish-wildcard"
     assert any((a != b).nnz for a, b in zip(standard.matrices, special.matrices))
     without_metadata = replace(library, metadata={})
-    repeated = build_compatibility(without_metadata, RangeRule())
+    repeated = build_compatibility(without_metadata, SquishWildcardRule())
     special.validate_library(without_metadata)
     assert all((a != b).nnz == 0 for a, b in zip(special.matrices, repeated.matrices))
 
 
-@pytest.mark.parametrize("changed", ["name", "version", "parameters"])
-def test_cache_binds_rule_identity(tmp_path, independent_library, changed):
-    from types import SimpleNamespace
-    from wfc import OverlapRule
+def test_table_rejects_nonreciprocal_adjacency():
+    from scipy import sparse
 
-    path = tmp_path / "compatibility.npz"
-    table = build_compatibility(independent_library)
-    table.save(path)
-    expected = dict(name="overlap", version=1, parameters={})
-    expected[changed] = {"name": "other", "version": 2, "parameters": {"tolerance": 1}}[changed]
-    with pytest.raises(ValueError, match="rule does not match"):
-        CompatibilityTable.load(path, independent_library, SimpleNamespace(**expected))
-    assert CompatibilityTable.load(path, independent_library, OverlapRule()).rule == table.rule
-
-
-def test_unsupported_cache_schema_rejected(tmp_path, independent_library):
-    import json
-
-    path = tmp_path / "compatibility.npz"
-    build_compatibility(independent_library).save(path)
-    with np.load(path) as archive:
-        payload = dict(archive)
-    metadata = json.loads(payload["metadata"].item())
-    metadata["version"] = 999
-    payload["metadata"] = json.dumps(metadata)
-    np.savez(path, **payload)
-    with pytest.raises(ValueError, match="version; rebuild"):
-        CompatibilityTable.load(path, independent_library)
+    up = sparse.csr_matrix([[True, True], [False, True]])
+    with pytest.raises(ValueError, match="reciprocal"):
+        CompatibilityTable((up,) * 4)

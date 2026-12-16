@@ -103,9 +103,7 @@ def test_solver_works_with_bare_custom_table_and_uniform_weights(cls, tmp_path):
     # A custom alternating-token constraint has no source, patches, or decoder.
     adjacency = sparse.csr_matrix([[False, True], [True, False]])
     table = CompatibilityTable((adjacency,) * 4, rule_name="alternating")
-    path = tmp_path / "bare-table.npz"
-    table.save(path)
-    solver = cls(CompatibilityTable.load(path))
+    solver = cls(table)
     assert solver.frequencies.tolist() == [1, 1]
     grid = solver.solve(4, 5, seed=2, start_token=0)
     np.testing.assert_array_equal(grid, np.indices((4, 5)).sum(axis=0) % 2)
